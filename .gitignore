@@ -1,6 +1,3 @@
-# 微信开发者工具个人配置（每位开发者本机独立）
-project.private.config.json
-
 # 编辑器 / 系统
 .vscode/
 .idea/
@@ -9,7 +6,3 @@ Thumbs.db
 
 # 日志
 *.log
-
-# Node / 单测工具链
-node_modules/
-coverage/
