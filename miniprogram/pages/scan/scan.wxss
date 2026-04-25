@@ -25,7 +25,38 @@
   margin-top: 120rpx;
 }
 
-.candidate-card {
+.manual-isbn {
+  margin-top: 80rpx;
+  text-align: center;
+}
+
+.manual-label {
+  font-size: 24rpx;
+  color: #999;
+  margin-bottom: 16rpx;
+}
+
+.manual-row {
+  display: flex;
+  gap: 16rpx;
+  align-items: center;
+}
+
+.manual-input {
+  flex: 1;
+  background: #fff;
+  border: 1rpx solid #e0e0e0;
+  border-radius: 8rpx;
+  padding: 16rpx 24rpx;
+  font-size: 28rpx;
+}
+
+.manual-submit {
+  flex-shrink: 0;
+}
+
+.candidate-card,
+.manual-card {
   margin-top: 64rpx;
   background: #fff;
   border-radius: 16rpx;
@@ -88,4 +119,37 @@
 .cancel-btn,
 .confirm-btn {
   flex: 1;
+}
+
+.manual-card-title {
+  font-size: 30rpx;
+  font-weight: 600;
+  color: #222;
+}
+
+.manual-card-isbn {
+  margin-top: 8rpx;
+  font-size: 24rpx;
+  color: #888;
+}
+
+.form-row {
+  margin-top: 24rpx;
+  display: flex;
+  align-items: center;
+}
+
+.form-row .label {
+  width: 140rpx;
+  font-size: 26rpx;
+  color: #666;
+  flex-shrink: 0;
+}
+
+.form-input {
+  flex: 1;
+  background: #f7f7f7;
+  border-radius: 8rpx;
+  padding: 12rpx 20rpx;
+  font-size: 28rpx;
 }

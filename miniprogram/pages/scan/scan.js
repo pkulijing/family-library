@@ -5,7 +5,10 @@ Page({
   data: {
     scanning: false,
     candidate: null,
-    coverFailed: false
+    coverFailed: false,
+    manualIsbnInput: '',
+    manualBookMode: false,
+    manualBook: null
   },
 
   onScan() {
@@ -20,6 +23,19 @@ Page({
         wx.showToast({ title: '扫码失败', icon: 'none' })
       }
     })
+  },
+
+  onManualIsbnInput(e) {
+    this.setData({ manualIsbnInput: e.detail.value })
+  },
+
+  onSubmitManualIsbn() {
+    const isbn = this.data.manualIsbnInput.trim()
+    if (!isbn) {
+      wx.showToast({ title: '请输入 ISBN', icon: 'none' })
+      return
+    }
+    this.handleIsbn(isbn)
   },
 
   async handleIsbn(isbn) {
@@ -37,7 +53,10 @@ Page({
     try {
       const meta = await isbnService.query(isbn)
       if (!meta) {
-        wx.showToast({ title: '未找到此 ISBN（手动补全 Step 5 上线）', icon: 'none' })
+        this.setData({
+          manualBookMode: true,
+          manualBook: { isbn, title: '', author: '', publisher: '', publishDate: '' }
+        })
         return
       }
       this.setData({ candidate: meta, coverFailed: false })
@@ -55,7 +74,7 @@ Page({
     try {
       await bookRepo.add({ ...candidate, scannedAt: Date.now() })
       wx.showToast({ title: '已录入', icon: 'success' })
-      this.setData({ candidate: null, coverFailed: false })
+      this.setData({ candidate: null, coverFailed: false, manualIsbnInput: '' })
     } catch (err) {
       wx.showToast({ title: '录入失败：' + err.message, icon: 'none' })
     }
@@ -67,5 +86,38 @@ Page({
 
   onCoverError() {
     this.setData({ coverFailed: true })
+  },
+
+  onManualBookField(e) {
+    const field = e.currentTarget.dataset.field
+    this.setData({ [`manualBook.${field}`]: e.detail.value })
+  },
+
+  async onManualBookConfirm() {
+    const { manualBook } = this.data
+    if (!manualBook.title.trim()) {
+      wx.showToast({ title: '至少填写书名', icon: 'none' })
+      return
+    }
+    const book = {
+      isbn: manualBook.isbn,
+      title: manualBook.title.trim(),
+      author: manualBook.author.trim(),
+      publisher: manualBook.publisher.trim(),
+      publishDate: manualBook.publishDate.trim(),
+      cover: '',
+      scannedAt: Date.now()
+    }
+    try {
+      await bookRepo.add(book)
+      wx.showToast({ title: '已录入', icon: 'success' })
+      this.setData({ manualBookMode: false, manualBook: null, manualIsbnInput: '' })
+    } catch (err) {
+      wx.showToast({ title: '录入失败：' + err.message, icon: 'none' })
+    }
+  },
+
+  onManualBookCancel() {
+    this.setData({ manualBookMode: false, manualBook: null })
   }
 })

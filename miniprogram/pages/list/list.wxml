@@ -11,7 +11,7 @@
       <view class="book-item" wx:for="{{books}}" wx:key="isbn">
         <view class="cover-wrap">
           <image
-            wx:if="{{!item.coverFailed}}"
+            wx:if="{{item.cover && !item.coverFailed}}"
             class="cover"
             src="{{item.cover}}"
             mode="aspectFit"
