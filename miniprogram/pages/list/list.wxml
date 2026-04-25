@@ -1,3 +1,33 @@
 <view class="container">
-  <view class="placeholder">藏书列表将在 Step 4 接入</view>
+  <view wx:if="{{!loaded}}" class="state">加载中…</view>
+
+  <view wx:elif="{{books.length === 0}}" class="state empty">
+    <view class="empty-text">还没录入任何书</view>
+    <button class="empty-btn" type="primary" bindtap="goScan">去扫一本</button>
+  </view>
+
+  <block wx:else>
+    <view class="book-list">
+      <view class="book-item" wx:for="{{books}}" wx:key="isbn">
+        <view class="cover-wrap">
+          <image
+            wx:if="{{!item.coverFailed}}"
+            class="cover"
+            src="{{item.cover}}"
+            mode="aspectFit"
+            binderror="onItemCoverError"
+            data-index="{{index}}"
+          />
+          <view wx:else class="cover-fallback">无封面</view>
+        </view>
+        <view class="info">
+          <view class="book-title">{{item.title || '（无标题）'}}</view>
+          <view class="book-meta" wx:if="{{item.author}}">{{item.author}}</view>
+          <view class="book-meta" wx:if="{{item.publisher}}">{{item.publisher}}</view>
+          <view class="book-meta meta-isbn">ISBN {{item.isbn}}</view>
+        </view>
+      </view>
+    </view>
+    <view class="footer-count">共 {{books.length}} 本</view>
+  </block>
 </view>
