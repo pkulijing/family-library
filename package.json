@@ -1,0 +1,17 @@
+{
+  "name": "family-library",
+  "private": true,
+  "description": "微信小程序家庭藏书管理（仓库根目录仅承载开发期工具，如单元测试；运行时代码在 miniprogram/）",
+  "scripts": {
+    "test": "jest"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "rootDir": ".",
+    "setupFiles": ["<rootDir>/tests/setup/wxMock.js"],
+    "testMatch": ["<rootDir>/tests/**/*.test.js"]
+  }
+}
