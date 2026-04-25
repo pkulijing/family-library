@@ -21,7 +21,8 @@ const OL_API = 'https://openlibrary.org/api/books'
 const COVER_BASE = 'https://covers.openlibrary.org/b/isbn'
 
 function buildCoverUrl(isbn) {
-  return `${COVER_BASE}/${isbn}-M.jpg`
+  // ?default=false 让无封面时返回 404 而不是 1×1 透明像素，前端 binderror 才能触发占位
+  return `${COVER_BASE}/${isbn}-M.jpg?default=false`
 }
 
 function parseEntry(isbn, entry) {
