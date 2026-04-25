@@ -1,0 +1,30 @@
+{
+  "pages": [
+    "pages/scan/scan",
+    "pages/list/list"
+  ],
+  "window": {
+    "backgroundTextStyle": "light",
+    "navigationBarBackgroundColor": "#ffffff",
+    "navigationBarTitleText": "家庭图书馆",
+    "navigationBarTextStyle": "black"
+  },
+  "tabBar": {
+    "color": "#999999",
+    "selectedColor": "#1aad19",
+    "backgroundColor": "#ffffff",
+    "borderStyle": "black",
+    "list": [
+      {
+        "pagePath": "pages/scan/scan",
+        "text": "扫码"
+      },
+      {
+        "pagePath": "pages/list/list",
+        "text": "藏书"
+      }
+    ]
+  },
+  "sitemapLocation": "../sitemap.json",
+  "style": "v2"
+}

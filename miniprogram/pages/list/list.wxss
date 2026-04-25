@@ -1,0 +1,10 @@
+.container {
+  padding: 32rpx;
+}
+
+.placeholder {
+  margin-top: 200rpx;
+  text-align: center;
+  color: #bbb;
+  font-size: 24rpx;
+}

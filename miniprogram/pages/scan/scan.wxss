@@ -1,0 +1,29 @@
+.container {
+  padding: 64rpx 48rpx;
+  min-height: 100vh;
+  box-sizing: border-box;
+}
+
+.hero {
+  margin-top: 80rpx;
+  text-align: center;
+}
+
+.title {
+  font-size: 56rpx;
+  font-weight: 600;
+  color: #222;
+}
+
+.subtitle {
+  margin-top: 16rpx;
+  font-size: 28rpx;
+  color: #888;
+}
+
+.placeholder {
+  margin-top: 200rpx;
+  text-align: center;
+  color: #bbb;
+  font-size: 24rpx;
+}

@@ -1,0 +1,7 @@
+<view class="container">
+  <view class="hero">
+    <view class="title">扫一扫</view>
+    <view class="subtitle">把书背面的 ISBN 条码对准镜头</view>
+  </view>
+  <view class="placeholder">扫码逻辑将在 Step 3 接入</view>
+</view>
