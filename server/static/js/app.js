@@ -334,6 +334,7 @@ function renderBooks() {
       ? `<span class="badge badge-muted">${escapeHtml(book.shelf)}</span>`
       : "";
     const statusLabel = STATUS_LABELS[book.status] || book.status;
+    const sourceLabel = SOURCE_LABELS[book.source] || book.source || "未知";
     const bookTags = Array.isArray(book.tags) ? book.tags : [];
     const tagBadges = bookTags
       .slice(0, 3)
@@ -351,6 +352,7 @@ function renderBooks() {
         <p class="book-meta">${escapeHtml([book.publisher, book.pub_date].filter(Boolean).join(" · ") || book.isbn)}</p>
         <div class="book-badges">
           <span class="badge badge-accent">${escapeHtml(statusLabel)}</span>
+          <span class="badge badge-muted">来源：${escapeHtml(sourceLabel)}</span>
           ${ratingBadge}
           ${shelfBadge}
           ${tagBadges}
@@ -386,10 +388,13 @@ async function refreshBooks() {
 }
 
 function renderRecentCard({ badge, title, subtitle, book }) {
+  const sourceSuffix = book
+    ? ` · 来源：${SOURCE_LABELS[book.source] || book.source || "未知"}`
+    : "";
   els.scanRecentCard.innerHTML = `
     <div class="recent-meta">
       <p class="recent-title"><span class="badge badge-accent">${escapeHtml(badge)}</span> ${escapeHtml(title)}</p>
-      <p class="recent-sub">${escapeHtml(subtitle)}</p>
+      <p class="recent-sub">${escapeHtml(`${subtitle}${sourceSuffix}`)}</p>
     </div>
     ${book ? `<button type="button" class="btn btn-secondary" id="btn-recent-detail">查看详情</button>` : ""}
   `;
@@ -496,7 +501,7 @@ function openDetailModal(book) {
         <p class="meta-line">ISBN：${escapeHtml(book.isbn)}</p>
         ${book.pages || book.price ? `<p class="meta-line">${escapeHtml([book.pages ? `${book.pages}页` : "", book.price || ""].filter(Boolean).join(" · "))}</p>` : ""}
         <div class="book-badges">
-          <span class="badge badge-muted">${escapeHtml(sourceLabel)}</span>
+          <span class="badge badge-muted">来源：${escapeHtml(sourceLabel)}</span>
           ${ratingHtml}
           ${book.shelf ? `<span class="badge badge-accent">${escapeHtml(book.shelf)}</span>` : ""}
         </div>
