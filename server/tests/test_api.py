@@ -473,7 +473,7 @@ def test_unresolved_review_regressions(tmp_path):
         assert sync4.json()["book"]["id"] == b4["id"]
         assert sync4.json()["book"]["title"] == "新书名B"
 
-        # Keep provider usage lint clean
+        # Confirm none of the above endpoints called external metadata providers
         assert provider.calls == []
 
 
@@ -531,3 +531,195 @@ def test_retry_deleted_mid_lookup_and_enrich_orphan_cover_cleanup(tmp_path):
         assert res.status_code == 200
         assert "9787544291170.jpg" in stub_covers.removed
         assert not (settings.covers_dir / "9787544291170.jpg").exists()
+
+
+def test_unconverged_review_fixes_regressions(tmp_path):
+    import asyncio
+    import re
+    import httpx
+    import respx
+    from app.services.cover_store import CoverStore
+
+    settings = Settings(data_dir=tmp_path)
+    stub_provider = _StubProvider()
+    stub_covers = _StubCoverStore(settings.covers_dir)
+    app = create_app(
+        settings=settings,
+        provider_chain=ProviderChain([stub_provider]),
+        cover_store=stub_covers,
+    )
+    client = TestClient(app)
+    with client:
+        repo = app.state.repo
+
+        # record_unresolved_with_book never overwrites authoritative book title
+        # or reopens resolved status (both add_to_library=True and False)
+        auth_isbn = "9787111544937"
+        auth_book = client.post(
+            "/api/books",
+            json={"isbn": auth_isbn, "title": "深入理解计算机系统 (第3版)", "source": "douban"},
+        ).json()
+        r_auth_add = client.post(
+            "/api/unresolved",
+            json={
+                "isbn": auth_isbn,
+                "title": "临时占位",
+                "provider_errors": ["douban: rate limited"],
+                "add_to_library": True,
+            },
+        )
+        assert r_auth_add.status_code == 201
+        assert r_auth_add.json()["book"]["title"] == "深入理解计算机系统 (第3版)"
+        assert r_auth_add.json()["item"]["title"] == "深入理解计算机系统 (第3版)"
+        assert r_auth_add.json()["item"]["status"] == "resolved"
+
+        r_auth_rec = client.post(
+            "/api/unresolved",
+            json={"isbn": auth_isbn, "provider_errors": ["timeout"], "add_to_library": False},
+        )
+        assert r_auth_rec.status_code == 201
+        assert r_auth_rec.json()["item"]["status"] == "resolved"
+        assert r_auth_rec.json()["item"]["attempts"] == 1
+        assert client.get(f"/api/books/{auth_book['id']}").json()["title"] == "深入理解计算机系统 (第3版)"
+
+        # POST /api/unresolved/{id}/book attaches manual book without altering
+        # attempts, last_tried_at, provider_errors, or existing status (pending or resolved)
+        p_isbn = "9780131103627"
+        rec_p = client.post(
+            "/api/unresolved",
+            json={
+                "isbn": p_isbn,
+                "shelf": "书房预设",
+                "note": "原备注",
+                "provider_errors": ["openlibrary: 404"],
+                "add_to_library": False,
+            },
+        ).json()["item"]
+        assert client.post(f"/api/unresolved/{rec_p['id']}/book", json={"title": "   "}).status_code in {400, 422}
+        assert client.post("/api/unresolved/99999/book", json={"title": "x"}).status_code == 404
+
+        # Omitting shelf/note inherits existing unresolved values into the new book and keeps them
+        attached_p = client.post(
+            f"/api/unresolved/{rec_p['id']}/book",
+            json={"title": "C语言影印版", "status": "reading"},
+        )
+        assert attached_p.status_code == 200
+        ap_item = attached_p.json()["item"]
+        ap_book = attached_p.json()["book"]
+        assert ap_book["title"] == "C语言影印版"
+        assert ap_book["source"] == "manual"
+        assert ap_book["status"] == "reading"
+        assert ap_book["shelf"] == "书房预设"
+        assert ap_book["note"] == "原备注"
+        assert ap_item["book_id"] == ap_book["id"]
+        assert ap_item["shelf"] == "书房预设"
+        assert ap_item["note"] == "原备注"
+        assert ap_item["attempts"] == rec_p["attempts"]
+        assert ap_item["last_tried_at"] == rec_p["last_tried_at"]
+        assert ap_item["provider_errors"] == ["openlibrary: 404"]
+        assert ap_item["status"] == "pending"
+
+        # Same check for a resolved record with book_id=None
+        r_isbn = "9787302054900"
+        rec_r = client.post(
+            "/api/unresolved",
+            json={"isbn": r_isbn, "provider_errors": ["douban: 404"], "add_to_library": False},
+        ).json()["item"]
+        rec_r = client.patch(f"/api/unresolved/{rec_r['id']}", json={"status": "resolved"}).json()
+        attached_r = client.post(
+            f"/api/unresolved/{rec_r['id']}/book",
+            json={"title": "编译原理手录"},
+        )
+        assert attached_r.status_code == 200
+        assert attached_r.json()["item"]["status"] == "resolved"
+        assert attached_r.json()["item"]["attempts"] == rec_r["attempts"]
+        assert attached_r.json()["item"]["last_tried_at"] == rec_r["last_tried_at"]
+        assert attached_r.json()["item"]["provider_errors"] == ["douban: 404"]
+
+        # Attaching to an item whose ISBN already has an authoritative book preserves title, shelf/note, and resolves
+        unres_auth_id = r_auth_rec.json()["item"]["id"]
+        client.patch(f"/api/unresolved/{unres_auth_id}", json={"shelf": "客厅A", "note": "初扫备注"})
+        attached_auth = client.post(
+            f"/api/unresolved/{unres_auth_id}/book",
+            json={"title": "不应覆盖豆瓣书名"},
+        )
+        assert attached_auth.status_code == 200
+        assert attached_auth.json()["book"]["title"] == "深入理解计算机系统 (第3版)"
+        assert attached_auth.json()["item"]["title"] == "深入理解计算机系统 (第3版)"
+        assert attached_auth.json()["item"]["shelf"] == "客厅A"
+        assert attached_auth.json()["item"]["note"] == "初扫备注"
+        assert attached_auth.json()["item"]["status"] == "resolved"
+
+        # enrich_unresolved omitting source preserves existing books.source
+        enr_keep_src = client.post(
+            f"/api/unresolved/{unres_auth_id}/enrich",
+            json={"title": "深入理解计算机系统（第3版修订）"},
+        )
+        assert enr_keep_src.status_code == 200
+        assert enr_keep_src.json()["book"]["source"] == "douban"
+
+        # mark_unresolved_resolved_by_isbn returns None if book_id no longer exists
+        assert repo.mark_unresolved_resolved_by_isbn(p_isbn, book_id=999999) is None
+        assert repo.find_unresolved_by_isbn(p_isbn)["status"] == "pending"
+
+        # remove_cover_if_unreferenced protects active book sharing same filename
+        c_isbn = "9787544291170"
+        rec_c = client.post(
+            "/api/unresolved",
+            json={"isbn": c_isbn, "title": "百年孤独", "add_to_library": True},
+        ).json()
+        book_c1_id = rec_c["book"]["id"]
+        item_c_id = rec_c["item"]["id"]
+        orig_dl = stub_covers.download_and_save
+
+        async def rebuild_during_download(isbn: str, url: str):
+            filename = await orig_dl(isbn, url)
+            repo.delete(book_c1_id)
+            new_book = repo.create({"isbn": isbn, "title": "百年孤独(重建)", "source": "douban"})
+            repo.set_cover_file(new_book["id"], filename)
+            return filename
+
+        stub_covers.download_and_save = rebuild_during_download
+        res_c = client.post(
+            f"/api/unresolved/{item_c_id}/enrich",
+            json={
+                "title": "百年孤独",
+                "cover_url": "https://img3.doubanio.com/view/subject/l/public/s2.jpg",
+                "source": "douban",
+            },
+        )
+        assert res_c.status_code == 200
+        assert (settings.covers_dir / f"{c_isbn}.jpg").exists()
+        stub_covers.download_and_save = orig_dl
+
+        # real CoverStore generates distinct filenames per download, and replace_cover_file
+        # returns the actually superseded cover so concurrent updates clean intermediate files
+        with respx.mock:
+            respx.get("https://img3.doubanio.com/view/subject/l/public/a.jpg").mock(
+                return_value=httpx.Response(200, content=b"\xff\xd8\xff\xe0A", headers={"content-type": "image/jpeg"})
+            )
+            respx.get("https://img3.doubanio.com/view/subject/l/public/b.jpg").mock(
+                return_value=httpx.Response(200, content=b"\xff\xd8\xff\xe0B", headers={"content-type": "image/jpeg"})
+            )
+            real_store = CoverStore(tmp_path / "real_covers")
+
+            async def run_downloads():
+                f1 = await real_store.download_and_save("9780131103627", "https://img3.doubanio.com/view/subject/l/public/a.jpg")
+                f2 = await real_store.download_and_save("9780131103627", "https://img3.doubanio.com/view/subject/l/public/b.jpg")
+                return f1, f2
+
+            f1, f2 = asyncio.run(run_downloads())
+            assert f1 is not None and f2 is not None
+            assert f1 != f2
+            assert re.match(r"^9780131103627-[0-9a-f]{8}\.jpg$", f1)
+            assert re.match(r"^9780131103627-[0-9a-f]{8}\.jpg$", f2)
+            assert (tmp_path / "real_covers" / f1).read_bytes() == b"\xff\xd8\xff\xe0A"
+            assert (tmp_path / "real_covers" / f2).read_bytes() == b"\xff\xd8\xff\xe0B"
+
+            # Simulate concurrent cover swap: replace_cover_file returns f1 when overwritten by f2
+            repo.set_cover_file(ap_book["id"], f1)
+            swapped = repo.replace_cover_file(ap_book["id"], f2)
+            assert swapped is not None and swapped[1] == f1
+            assert repo.remove_cover_if_unreferenced(real_store, swapped[1]) is True
+            assert not (tmp_path / "real_covers" / f1).exists()
+            assert (tmp_path / "real_covers" / f2).exists()

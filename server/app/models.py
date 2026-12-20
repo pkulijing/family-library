@@ -213,6 +213,26 @@ class UnresolvedIsbnUpdate(BaseModel):
         return _strip_optional(value)
 
 
+class UnresolvedAttachBookRequest(BaseModel):
+    title: str
+    shelf: str | None = None
+    note: str | None = None
+    status: ReadingStatus = ReadingStatus.unread
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("书名不能为空")
+        return stripped
+
+    @field_validator("shelf", "note")
+    @classmethod
+    def clean_optional(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+
 class UnresolvedIsbnOut(BaseModel):
     id: int
     isbn: str

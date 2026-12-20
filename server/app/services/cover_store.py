@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -131,7 +132,7 @@ class CoverStore:
         if not ext:
             return None
 
-        filename = f"{isbn}.{ext}"
+        filename = f"{isbn}-{secrets.token_hex(4)}.{ext}"
         target = (self._covers_dir / filename).resolve()
         if target.parent != self._covers_dir.resolve():
             return None

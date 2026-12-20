@@ -7,9 +7,11 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from ..db import _UNSET
 from ..isbn import InvalidIsbnError, canonicalize_isbn, isbn13_to_isbn10
 from ..models import (
     BookMetadataOut,
+    UnresolvedAttachBookRequest,
     UnresolvedCreateResponse,
     UnresolvedEnrichRequest,
     UnresolvedIsbnCreate,
@@ -124,6 +126,29 @@ def record_unresolved(
     )
 
 
+@router.post("/{item_id}/book", response_model=UnresolvedCreateResponse)
+def attach_book_to_unresolved(
+    item_id: int,
+    payload: UnresolvedAttachBookRequest,
+    request: Request,
+) -> UnresolvedCreateResponse:
+    sent = payload.model_dump(exclude_unset=True)
+    result = request.app.state.repo.attach_manual_book_to_unresolved(
+        item_id,
+        title=payload.title,
+        shelf=sent["shelf"] if "shelf" in sent else _UNSET,
+        note=sent["note"] if "note" in sent else _UNSET,
+        status=payload.status.value,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="未找到该待补全记录")
+    item_row, book_row = result
+    return UnresolvedCreateResponse(
+        item=row_to_unresolved_out(item_row),
+        book=row_to_book_out(book_row),
+    )
+
+
 @router.patch("/{item_id}", response_model=UnresolvedIsbnOut)
 def update_unresolved(
     item_id: int,
@@ -200,7 +225,8 @@ async def enrich_unresolved(
     cover_store = request.app.state.cover_store
     data = payload.model_dump(exclude_unset=True)
     data["title"] = payload.title
-    data["source"] = payload.source
+    if "source" in data:
+        data["source"] = payload.source
     if "status" in data and data["status"] is not None:
         data["status"] = payload.status.value
 
@@ -216,11 +242,13 @@ async def enrich_unresolved(
     if payload.cover_url:
         cover_file = await cover_store.download_and_save(book_row["isbn"], payload.cover_url)
         if cover_file:
-            updated_book = repo.set_cover_file(book_row["id"], cover_file)
-            if updated_book is not None:
-                book_row = updated_book
+            replaced = repo.replace_cover_file(book_row["id"], cover_file)
+            if replaced is not None:
+                book_row, replaced_cover = replaced
+                if replaced_cover and replaced_cover != cover_file:
+                    repo.remove_cover_if_unreferenced(cover_store, replaced_cover)
             else:
-                cover_store.remove(cover_file)
+                repo.remove_cover_if_unreferenced(cover_store, cover_file)
 
     return UnresolvedCreateResponse(
         item=row_to_unresolved_out(item_row),

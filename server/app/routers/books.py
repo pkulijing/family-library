@@ -84,11 +84,13 @@ async def create_book(payload: BookCreate, request: Request) -> BookOut | JSONRe
     if payload.cover_url:
         cover_file = await cover_store.download_and_save(isbn, payload.cover_url)
         if cover_file:
-            updated = repo.set_cover_file(created["id"], cover_file)
-            if updated is not None:
-                created = updated
+            replaced = repo.replace_cover_file(created["id"], cover_file)
+            if replaced is not None:
+                created, replaced_cover = replaced
+                if replaced_cover and replaced_cover != cover_file:
+                    repo.remove_cover_if_unreferenced(cover_store, replaced_cover)
             else:
-                cover_store.remove(cover_file)
+                repo.remove_cover_if_unreferenced(cover_store, cover_file)
 
     return row_to_book_out(created)
 
@@ -116,10 +118,11 @@ def update_book(book_id: int, payload: BookUpdate, request: Request) -> BookOut:
 
 @router.delete("/books/{book_id}", status_code=204)
 def delete_book(book_id: int, request: Request) -> Response:
-    deleted = request.app.state.repo.delete(book_id)
+    repo = request.app.state.repo
+    deleted = repo.delete(book_id)
     if deleted is None:
         raise HTTPException(status_code=404, detail="未找到该书")
-    request.app.state.cover_store.remove(deleted.get("cover_file"))
+    repo.remove_cover_if_unreferenced(request.app.state.cover_store, deleted.get("cover_file"))
     return Response(status_code=204)
 
 

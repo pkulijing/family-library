@@ -5,9 +5,16 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .models import normalize_tags
+
+
+class _CoverRemover(Protocol):
+    def remove(self, cover_file: str | None) -> None: ...
+
+
+_UNSET: Any = object()
 
 
 class DuplicateIsbnError(Exception):
@@ -430,21 +437,37 @@ class BookRepository:
             ).fetchone()
         return _row_to_dict(row) if row is not None else None
 
-    def set_cover_file(self, book_id: int, cover_file: str | None) -> dict[str, Any] | None:
+    def replace_cover_file(
+        self,
+        book_id: int,
+        cover_file: str | None,
+    ) -> tuple[dict[str, Any], str | None] | None:
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE books SET cover_file = ?, updated_at = ? WHERE id = ?",
-                (cover_file, _now_ms(), book_id),
-            )
-            if cur.rowcount == 0:
-                self._conn.rollback()
+            existing = self._conn.execute(
+                "SELECT cover_file FROM books WHERE id = ?",
+                (book_id,),
+            ).fetchone()
+            if existing is None:
                 return None
-            self._conn.commit()
+            previous_cover: str | None = existing["cover_file"]
+            try:
+                self._conn.execute(
+                    "UPDATE books SET cover_file = ?, updated_at = ? WHERE id = ?",
+                    (cover_file, _now_ms(), book_id),
+                )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
             row = self._conn.execute(
                 "SELECT * FROM books WHERE id = ?",
                 (book_id,),
             ).fetchone()
-        return _row_to_dict(row) if row is not None else None
+        return _row_to_dict(row), previous_cover
+
+    def set_cover_file(self, book_id: int, cover_file: str | None) -> dict[str, Any] | None:
+        replaced = self.replace_cover_file(book_id, cover_file)
+        return replaced[0] if replaced is not None else None
 
     def delete(self, book_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -510,61 +533,65 @@ class BookRepository:
         cleaned_raw = (raw_isbn or isbn).strip() or isbn
         errors_json = _dump_errors(provider_errors) if provider_errors is not None else "[]"
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT * FROM unresolved_isbns WHERE isbn = ?",
-                (isbn,),
-            ).fetchone()
-            if existing is None:
-                self._conn.execute(
-                    """
-                    INSERT INTO unresolved_isbns (
-                        isbn, raw_isbn, isbn10, title, shelf, note,
-                        provider_errors, attempts, book_id, status,
-                        created_at, updated_at, last_tried_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?, ?, ?)
-                    """,
-                    (
-                        isbn,
-                        cleaned_raw,
-                        isbn10,
-                        title,
-                        shelf,
-                        note,
-                        errors_json,
-                        book_id,
-                        now,
-                        now,
-                        now,
-                    ),
-                )
-            else:
-                updates: dict[str, Any] = {
-                    "status": "pending",
-                    "attempts": int(existing["attempts"] or 0) + 1,
-                    "last_tried_at": now,
-                    "updated_at": now,
-                }
-                if provider_errors is not None:
-                    updates["provider_errors"] = errors_json
-                if isbn10 is not None and not existing["isbn10"]:
-                    updates["isbn10"] = isbn10
-                if title is not None:
-                    updates["title"] = title
-                if shelf is not None:
-                    updates["shelf"] = shelf
-                if note is not None:
-                    updates["note"] = note
-                if book_id is not None:
-                    updates["book_id"] = book_id
-                if raw_isbn and raw_isbn.strip() and existing["raw_isbn"] == isbn:
-                    updates["raw_isbn"] = raw_isbn.strip()
-                set_sql = ", ".join(f"{col} = ?" for col in updates)
-                params = list(updates.values()) + [existing["id"]]
-                self._conn.execute(
-                    f"UPDATE unresolved_isbns SET {set_sql} WHERE id = ?",
-                    params,
-                )
-            self._conn.commit()
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM unresolved_isbns WHERE isbn = ?",
+                    (isbn,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO unresolved_isbns (
+                            isbn, raw_isbn, isbn10, title, shelf, note,
+                            provider_errors, attempts, book_id, status,
+                            created_at, updated_at, last_tried_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?, ?, ?)
+                        """,
+                        (
+                            isbn,
+                            cleaned_raw,
+                            isbn10,
+                            title,
+                            shelf,
+                            note,
+                            errors_json,
+                            book_id,
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+                else:
+                    updates: dict[str, Any] = {
+                        "status": "pending",
+                        "attempts": int(existing["attempts"] or 0) + 1,
+                        "last_tried_at": now,
+                        "updated_at": now,
+                    }
+                    if provider_errors is not None:
+                        updates["provider_errors"] = errors_json
+                    if isbn10 is not None and not existing["isbn10"]:
+                        updates["isbn10"] = isbn10
+                    if title is not None:
+                        updates["title"] = title
+                    if shelf is not None:
+                        updates["shelf"] = shelf
+                    if note is not None:
+                        updates["note"] = note
+                    if book_id is not None:
+                        updates["book_id"] = book_id
+                    if raw_isbn and raw_isbn.strip() and existing["raw_isbn"] == isbn:
+                        updates["raw_isbn"] = raw_isbn.strip()
+                    set_sql = ", ".join(f"{col} = ?" for col in updates)
+                    params = list(updates.values()) + [existing["id"]]
+                    self._conn.execute(
+                        f"UPDATE unresolved_isbns SET {set_sql} WHERE id = ?",
+                        params,
+                    )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
             row = self._conn.execute(
                 f"{_UNRESOLVED_SELECT_SQL} WHERE u.isbn = ?",
                 (isbn,),
@@ -636,6 +663,9 @@ class BookRepository:
                     (isbn,),
                 ).fetchone()
                 book_id: int | None = book_row["id"] if book_row is not None else None
+                is_authoritative = (
+                    book_row is not None and (book_row["source"] or "manual") != "manual"
+                )
 
                 if add_to_library:
                     if book_row is None:
@@ -648,11 +678,14 @@ class BookRepository:
                             (isbn, title, status, shelf, note, now, now),
                         )
                         book_id = cur.lastrowid
-                    elif title and title != book_row["title"]:
+                    elif not is_authoritative and title and title != book_row["title"]:
                         self._conn.execute(
                             "UPDATE books SET title = ?, updated_at = ? WHERE id = ?",
                             (title, now, book_id),
                         )
+
+                target_status = "resolved" if is_authoritative else "pending"
+                effective_title = book_row["title"] if is_authoritative else title
 
                 existing = self._conn.execute(
                     "SELECT * FROM unresolved_isbns WHERE isbn = ?",
@@ -665,17 +698,18 @@ class BookRepository:
                             isbn, raw_isbn, isbn10, title, shelf, note,
                             provider_errors, attempts, book_id, status,
                             created_at, updated_at, last_tried_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                         """,
                         (
                             isbn,
                             cleaned_raw,
                             isbn10,
-                            title,
+                            effective_title,
                             shelf,
                             note,
                             errors_json,
                             book_id,
+                            target_status,
                             now,
                             now,
                             now,
@@ -683,21 +717,22 @@ class BookRepository:
                     )
                 else:
                     updates: dict[str, Any] = {
-                        "status": "pending",
-                        "attempts": int(existing["attempts"] or 0) + 1,
-                        "last_tried_at": now,
+                        "status": target_status,
                         "updated_at": now,
                     }
-                    if provider_errors is not None:
-                        updates["provider_errors"] = errors_json
+                    if not is_authoritative:
+                        updates["attempts"] = int(existing["attempts"] or 0) + 1
+                        updates["last_tried_at"] = now
+                        if provider_errors is not None:
+                            updates["provider_errors"] = errors_json
+                        if shelf is not None:
+                            updates["shelf"] = shelf
+                        if note is not None:
+                            updates["note"] = note
                     if isbn10 is not None and not existing["isbn10"]:
                         updates["isbn10"] = isbn10
-                    if title is not None:
-                        updates["title"] = title
-                    if shelf is not None:
-                        updates["shelf"] = shelf
-                    if note is not None:
-                        updates["note"] = note
+                    if effective_title is not None:
+                        updates["title"] = effective_title
                     if book_id is not None:
                         updates["book_id"] = book_id
                     if raw_isbn and raw_isbn.strip() and existing["raw_isbn"] == isbn:
@@ -833,6 +868,111 @@ class BookRepository:
             ).fetchone()
         return _unresolved_row_to_dict(item_row), _row_to_dict(book_row)
 
+    def attach_manual_book_to_unresolved(
+        self,
+        item_id: int,
+        *,
+        title: str,
+        shelf: Any = _UNSET,
+        note: Any = _UNSET,
+        status: str = "unread",
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        now = _now_ms()
+        with self._lock:
+            try:
+                item = self._conn.execute(
+                    "SELECT * FROM unresolved_isbns WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+                if item is None:
+                    return None
+
+                isbn = item["isbn"]
+                book_row = self._conn.execute(
+                    "SELECT * FROM books WHERE isbn = ?",
+                    (isbn,),
+                ).fetchone()
+                is_authoritative = (
+                    book_row is not None and (book_row["source"] or "manual") != "manual"
+                )
+
+                if book_row is None:
+                    book_shelf = item["shelf"] if shelf is _UNSET else shelf
+                    book_note = item["note"] if note is _UNSET else note
+                    cur = self._conn.execute(
+                        """
+                        INSERT INTO books (
+                            isbn, title, status, shelf, note, tags, source, added_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, '[]', 'manual', ?, ?)
+                        """,
+                        (isbn, title, status, book_shelf, book_note, now, now),
+                    )
+                    book_id = cur.lastrowid
+                    effective_title = title
+                elif not is_authoritative:
+                    book_id = book_row["id"]
+                    if title != book_row["title"]:
+                        self._conn.execute(
+                            "UPDATE books SET title = ?, updated_at = ? WHERE id = ?",
+                            (title, now, book_id),
+                        )
+                    effective_title = title
+                else:
+                    book_id = book_row["id"]
+                    effective_title = book_row["title"]
+
+                unres_updates: dict[str, Any] = {
+                    "book_id": book_id,
+                    "title": effective_title,
+                    "updated_at": now,
+                }
+                if is_authoritative:
+                    unres_updates["status"] = "resolved"
+                else:
+                    if shelf is not _UNSET:
+                        unres_updates["shelf"] = shelf
+                    if note is not _UNSET:
+                        unres_updates["note"] = note
+
+                set_sql = ", ".join(f"{col} = ?" for col in unres_updates)
+                params = list(unres_updates.values()) + [item_id]
+                self._conn.execute(
+                    f"UPDATE unresolved_isbns SET {set_sql} WHERE id = ?",
+                    params,
+                )
+
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+            item_row = self._conn.execute(
+                f"{_UNRESOLVED_SELECT_SQL} WHERE u.id = ?",
+                (item_id,),
+            ).fetchone()
+            final_book_row = self._conn.execute(
+                "SELECT * FROM books WHERE id = ?",
+                (book_id,),
+            ).fetchone()
+        return _unresolved_row_to_dict(item_row), _row_to_dict(final_book_row)
+
+    def remove_cover_if_unreferenced(
+        self,
+        cover_store: _CoverRemover,
+        cover_file: str | None,
+    ) -> bool:
+        if not cover_file:
+            return False
+        with self._lock:
+            ref = self._conn.execute(
+                "SELECT 1 FROM books WHERE cover_file = ? LIMIT 1",
+                (cover_file,),
+            ).fetchone()
+            if ref is not None:
+                return False
+            cover_store.remove(cover_file)
+            return True
+
     def bump_unresolved_attempt(
         self,
         item_id: int,
@@ -842,21 +982,25 @@ class BookRepository:
         now = _now_ms()
         errors_json = _dump_errors(provider_errors)
         with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE unresolved_isbns
-                SET attempts = COALESCE(attempts, 0) + 1,
-                    last_tried_at = ?,
-                    provider_errors = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (last_tried_at, errors_json, now, item_id),
-            )
-            if cur.rowcount == 0:
+            try:
+                cur = self._conn.execute(
+                    """
+                    UPDATE unresolved_isbns
+                    SET attempts = COALESCE(attempts, 0) + 1,
+                        last_tried_at = ?,
+                        provider_errors = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (last_tried_at, errors_json, now, item_id),
+                )
+                if cur.rowcount == 0:
+                    self._conn.rollback()
+                    return None
+                self._conn.commit()
+            except BaseException:
                 self._conn.rollback()
-                return None
-            self._conn.commit()
+                raise
             row = self._conn.execute(
                 f"{_UNRESOLVED_SELECT_SQL} WHERE u.id = ?",
                 (item_id,),
@@ -870,25 +1014,29 @@ class BookRepository:
     ) -> dict[str, Any] | None:
         now = _now_ms()
         with self._lock:
-            book_exists = self._conn.execute(
-                "SELECT 1 FROM books WHERE id = ?",
-                (book_id,),
-            ).fetchone()
-            if book_exists is None:
-                return None
-            cur = self._conn.execute(
-                """
-                UPDATE unresolved_isbns
-                SET book_id = ?,
-                    updated_at = ?
-                WHERE isbn = ?
-                """,
-                (book_id, now, isbn),
-            )
-            if cur.rowcount == 0:
+            try:
+                book_exists = self._conn.execute(
+                    "SELECT 1 FROM books WHERE id = ?",
+                    (book_id,),
+                ).fetchone()
+                if book_exists is None:
+                    return None
+                cur = self._conn.execute(
+                    """
+                    UPDATE unresolved_isbns
+                    SET book_id = ?,
+                        updated_at = ?
+                    WHERE isbn = ?
+                    """,
+                    (book_id, now, isbn),
+                )
+                if cur.rowcount == 0:
+                    self._conn.rollback()
+                    return None
+                self._conn.commit()
+            except BaseException:
                 self._conn.rollback()
-                return None
-            self._conn.commit()
+                raise
             row = self._conn.execute(
                 f"{_UNRESOLVED_SELECT_SQL} WHERE u.isbn = ?",
                 (isbn,),
@@ -951,31 +1099,36 @@ class BookRepository:
     ) -> dict[str, Any] | None:
         now = _now_ms()
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT * FROM unresolved_isbns WHERE isbn = ?",
-                (isbn,),
-            ).fetchone()
-            if existing is None:
-                return None
-            safe_book_id: int | None = None
-            if book_id is not None:
-                book_exists = self._conn.execute(
-                    "SELECT 1 FROM books WHERE id = ?",
-                    (book_id,),
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM unresolved_isbns WHERE isbn = ?",
+                    (isbn,),
                 ).fetchone()
-                if book_exists is not None:
+                if existing is None:
+                    return None
+                safe_book_id: int | None = None
+                if book_id is not None:
+                    book_exists = self._conn.execute(
+                        "SELECT 1 FROM books WHERE id = ?",
+                        (book_id,),
+                    ).fetchone()
+                    if book_exists is None:
+                        return None
                     safe_book_id = book_id
-            self._conn.execute(
-                """
-                UPDATE unresolved_isbns
-                SET status = 'resolved',
-                    book_id = COALESCE(?, book_id),
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (safe_book_id, now, existing["id"]),
-            )
-            self._conn.commit()
+                self._conn.execute(
+                    """
+                    UPDATE unresolved_isbns
+                    SET status = 'resolved',
+                        book_id = COALESCE(?, book_id),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (safe_book_id, now, existing["id"]),
+                )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
             row = self._conn.execute(
                 f"{_UNRESOLVED_SELECT_SQL} WHERE u.id = ?",
                 (existing["id"],),
@@ -984,14 +1137,18 @@ class BookRepository:
 
     def delete_unresolved(self, item_id: int) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute(
-                f"{_UNRESOLVED_SELECT_SQL} WHERE u.id = ?",
-                (item_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            self._conn.execute("DELETE FROM unresolved_isbns WHERE id = ?", (item_id,))
-            self._conn.commit()
+            try:
+                row = self._conn.execute(
+                    f"{_UNRESOLVED_SELECT_SQL} WHERE u.id = ?",
+                    (item_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                self._conn.execute("DELETE FROM unresolved_isbns WHERE id = ?", (item_id,))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
         return _unresolved_row_to_dict(row)
 
     def unresolved_stats(self) -> dict[str, int]:

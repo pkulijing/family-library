@@ -1,4 +1,5 @@
 import {
+  attachBookToUnresolved,
   coverProxyUrl,
   createBook,
   deleteBook,
@@ -57,6 +58,7 @@ const state = {
   resumeAfterModal: false,
   inFlightRetryIds: new Set(),
   unresolvedReqSeq: 0,
+  freshActionSeq: 0,
   searchTimer: null,
   toastTimer: null,
 };
@@ -366,8 +368,12 @@ function switchTab(tab) {
     }
     refreshUnresolved();
   } else if (tab === "scan") {
-    if (scanner.running && scanner.paused && !hasOpenModal()) {
-      scanner.resume();
+    if (scanner.running && scanner.paused) {
+      if (!hasOpenModal() && !isRetryBusy()) {
+        scanner.resume();
+      } else {
+        state.resumeAfterModal = true;
+      }
     }
     lookupQueue.drain();
   }
@@ -667,9 +673,15 @@ async function copyAllPendingIsbns() {
       ta.style.position = "fixed";
       ta.style.left = "-9999px";
       document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
+      try {
+        ta.select();
+        const copied = document.execCommand("copy");
+        if (!copied) {
+          throw new Error("浏览器拒绝复制");
+        }
+      } finally {
+        document.body.removeChild(ta);
+      }
     }
     showToast(`已复制 ${uniqueIsbns.length} 个 ISBN`);
   } catch (err) {
@@ -739,6 +751,63 @@ function renderRecentCard({ badge, badgeClass = "badge-accent", title, subtitle,
   }
 }
 
+function setUnresolvedActionsDisabled(disabled) {
+  els.btnUnresolvedSaveBook.disabled = disabled;
+  els.btnUnresolvedRecordOnly.disabled = disabled;
+  els.btnUnresolvedFullManual.disabled = disabled;
+}
+
+async function openFreshUnresolvedAction({
+  isbn,
+  isbn10 = null,
+  rawIsbn = "",
+  providerErrors = [],
+} = {}) {
+  const seq = ++state.freshActionSeq;
+  try {
+    const data = await listUnresolved({ status: "all", q: isbn });
+    if (seq !== state.freshActionSeq || hasOpenModal()) {
+      return;
+    }
+    const fresh = (data.items || []).find((entry) => entry.isbn === isbn) || null;
+    if (fresh && fresh.status === "resolved" && fresh.book_id) {
+      try {
+        const book = await getBook(fresh.book_id);
+        if (seq !== state.freshActionSeq || hasOpenModal()) {
+          return;
+        }
+        openDetailModal(book);
+        return;
+      } catch (bookErr) {
+        if (seq !== state.freshActionSeq || hasOpenModal()) {
+          return;
+        }
+        if (bookErr.status === 404) {
+          openUnresolvedModal({ mode: "edit", item: { ...fresh, book_id: null } });
+          return;
+        }
+        showToast(`打开书目失败：${bookErr.message}`);
+        return;
+      }
+    }
+    if (fresh) {
+      openUnresolvedModal({ mode: "edit", item: fresh });
+      return;
+    }
+    openUnresolvedModal({
+      mode: "create",
+      isbn,
+      isbn10,
+      rawIsbn,
+      providerErrors,
+    });
+  } catch (err) {
+    if (seq === state.freshActionSeq) {
+      showToast(`读取最新记录失败：${err.message}`);
+    }
+  }
+}
+
 function openUnresolvedModal({
   mode = "create",
   isbn = "",
@@ -788,8 +857,11 @@ function openUnresolvedModal({
   els.unresolvedSummary.innerHTML = isbnLines.join("");
 
   els.unresolvedTitle.value = target?.title || target?.book_title || "";
-  els.unresolvedShelf.value = target?.shelf || els.confirmShelf.value || "";
+  els.unresolvedShelf.value = isEdit
+    ? (target?.shelf || "")
+    : (target?.shelf || els.confirmShelf.value || "");
   els.unresolvedNote.value = target?.note || "";
+  setUnresolvedActionsDisabled(false);
 
   openModal(els.unresolvedModal);
   window.setTimeout(() => {
@@ -801,6 +873,8 @@ function openConfirmModal(metadata, { enrichItem = null, existingBook = null } =
   state.pendingMetadata = metadata;
   state.pendingEnrichItem = enrichItem;
   state.pendingEnrichBook = existingBook;
+  els.btnConfirmSave.disabled = false;
+  els.btnConfirmEdit.disabled = false;
 
   const isEnrich = Boolean(enrichItem);
   els.confirmTitle.textContent = isEnrich ? "查到书目 · 确认回填补全" : "确认加入书库";
@@ -1110,12 +1184,33 @@ async function processLookupItem(item) {
   setScanStatus(`正在查询 ISBN ${isbn}…`);
 
   try {
-    const res = item.prefetchedResult || await lookupIsbn(isbn);
+    let res;
+    if (item.prefetchedResult) {
+      res = item.prefetchedResult;
+      const listed = await listBooks({ q: isbn });
+      const existingBook = (listed.items || []).find((book) => book.isbn === isbn) || null;
+      if (existingBook) {
+        res = { status: "already_exists", isbn, book: existingBook };
+      } else if (res.status === "not_found") {
+        const unresData = await listUnresolved({ status: "all", q: isbn });
+        const freshUnres = (unresData.items || []).find((entry) => entry.isbn === isbn) || null;
+        res = { ...res, unresolved: freshUnres };
+      }
+    } else {
+      res = await lookupIsbn(isbn);
+    }
     setScanStatus("");
 
     if (!els.toggleContinuous.checked && !lookupQueue.canProcess()) {
-      lookupQueue.requeueFront({ ...item, prefetchedResult: res });
-      showToast(`已查到 ${isbn}，关闭当前弹层或返回扫码页后展示`);
+      if (res.status === "already_exists") {
+        lookupQueue.requeueFront({ isbn, rawIsbn, fromScanner: item.fromScanner });
+      } else {
+        lookupQueue.requeueFront({ ...item, prefetchedResult: res });
+      }
+      const deferMsg = res.status === "not_found"
+        ? `${isbn} 未查到，关闭当前弹层或返回扫码页后打开兜底记录`
+        : `已查到 ${isbn}，关闭当前弹层或返回扫码页后展示`;
+      showToast(deferMsg);
       return;
     }
 
@@ -1174,20 +1269,33 @@ async function processLookupItem(item) {
           provider_errors: res.provider_errors || [],
           add_to_library: false,
         });
-        showToast("未查到该书，已记入「待补全」");
-        renderRecentCard({
-          badge: "待补全",
-          badgeClass: "badge-gold",
-          title: recorded.item?.title || `ISBN ${res.isbn}`,
-          subtitle: errTip || "已自动记入待补全列表，可点击右侧补填书名",
-          actionLabel: "补填书名",
-          onAction: () => {
-            openUnresolvedModal({
-              mode: "edit",
-              item: recorded.item,
-            });
-          },
-        });
+        if (recorded.item?.status === "resolved" && recorded.book) {
+          showToast(`该书已在书库中：${recorded.book.title}`);
+          renderRecentCard({
+            badge: "已在书库",
+            badgeClass: "badge-accent",
+            title: recorded.book.title,
+            subtitle: recorded.book.author || recorded.book.isbn,
+            book: recorded.book,
+          });
+        } else {
+          showToast("未查到该书，已记入「待补全」");
+          renderRecentCard({
+            badge: "待补全",
+            badgeClass: "badge-gold",
+            title: recorded.item?.title || `ISBN ${res.isbn}`,
+            subtitle: errTip || "已自动记入待补全列表，可点击右侧补填书名",
+            actionLabel: "补填书名",
+            onAction: () => {
+              openFreshUnresolvedAction({
+                isbn: res.isbn,
+                isbn10: resolvedIsbn10,
+                rawIsbn,
+                providerErrors: res.provider_errors || [],
+              });
+            },
+          });
+        }
         refreshUnresolved();
       } catch (recordErr) {
         showToast(`未查到该书，且记录失败：${recordErr.message}`);
@@ -1203,13 +1311,11 @@ async function processLookupItem(item) {
       subtitle: errTip || "可输入书名快速入库，或仅记下 ISBN 稍后处理",
       actionLabel: "兜底记录",
       onAction: () => {
-        openUnresolvedModal({
-          mode: "create",
+        openFreshUnresolvedAction({
           isbn: res.isbn,
           isbn10: resolvedIsbn10,
           rawIsbn,
           providerErrors: res.provider_errors || [],
-          existing: res.unresolved || null,
         });
       },
     });
@@ -1340,8 +1446,10 @@ function bindEvents() {
         showToast(`保存失败：${err.message}`);
       }
     } finally {
-      els.btnConfirmSave.disabled = false;
-      els.btnConfirmEdit.disabled = false;
+      if (isStillCurrent() || els.confirmModal.classList.contains("is-hidden")) {
+        els.btnConfirmSave.disabled = false;
+        els.btnConfirmEdit.disabled = false;
+      }
     }
   });
 
@@ -1415,12 +1523,6 @@ function bindEvents() {
     }
   });
 
-  function setUnresolvedActionsDisabled(disabled) {
-    els.btnUnresolvedSaveBook.disabled = disabled;
-    els.btnUnresolvedRecordOnly.disabled = disabled;
-    els.btnUnresolvedFullManual.disabled = disabled;
-  }
-
   els.unresolvedForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const ctx = state.unresolvedContext;
@@ -1439,12 +1541,29 @@ function bindEvents() {
     const note = els.unresolvedNote.value.trim() || null;
     setUnresolvedActionsDisabled(true);
     try {
-      if (ctx.mode === "edit" && ctx.item?.book_id) {
-        await updateUnresolved(ctx.item.id, { title, shelf, note });
-        if (state.unresolvedContext === ctx) {
-          closeModal(els.unresolvedModal);
+      if (ctx.mode === "edit" && ctx.item) {
+        if (ctx.item.book_id) {
+          await updateUnresolved(ctx.item.id, { title, shelf, note });
+          if (state.unresolvedContext === ctx) {
+            closeModal(els.unresolvedModal);
+          }
+          showToast("已保存并同步书名");
+        } else {
+          const res = await attachBookToUnresolved(ctx.item.id, {
+            title,
+            shelf,
+            note,
+            status: "unread",
+          });
+          if (state.unresolvedContext === ctx) {
+            closeModal(els.unresolvedModal);
+          }
+          if (res.book && res.book.source !== "manual") {
+            showToast(`该书已在书库中：${res.book.title}`);
+          } else {
+            showToast(`已入库并关联：${res.book?.title || title}`);
+          }
         }
-        showToast("已保存并同步书名");
       } else {
         const res = await recordUnresolved({
           isbn: ctx.isbn,
@@ -1459,13 +1578,19 @@ function bindEvents() {
         if (state.unresolvedContext === ctx) {
           closeModal(els.unresolvedModal);
         }
-        showToast(`已入库并记入待补全：${res.book?.title || title}`);
+        if (res.item?.status === "resolved" && res.book) {
+          showToast(`该书已在书库中：${res.book.title}`);
+        } else {
+          showToast(`已入库并记入待补全：${res.book?.title || title}`);
+        }
         if (res.book) {
           renderRecentCard({
-            badge: "待补全",
-            badgeClass: "badge-gold",
+            badge: res.item?.status === "resolved" ? "已在书库" : "待补全",
+            badgeClass: res.item?.status === "resolved" ? "badge-accent" : "badge-gold",
             title: res.book.title,
-            subtitle: `已加入书库 · ISBN ${res.book.isbn}`,
+            subtitle: res.item?.status === "resolved"
+              ? (res.book.author || `ISBN ${res.book.isbn}`)
+              : `已加入书库 · ISBN ${res.book.isbn}`,
             book: res.book,
           });
         }
@@ -1480,7 +1605,9 @@ function bindEvents() {
         showToast(`保存失败：${err.message}`);
       }
     } finally {
-      setUnresolvedActionsDisabled(false);
+      if (state.unresolvedContext === ctx || els.unresolvedModal.classList.contains("is-hidden")) {
+        setUnresolvedActionsDisabled(false);
+      }
     }
   });
 
@@ -1513,15 +1640,33 @@ function bindEvents() {
         if (state.unresolvedContext === ctx) {
           closeModal(els.unresolvedModal);
         }
-        showToast("已记入「待补全」列表");
-        renderRecentCard({
-          badge: "待补全",
-          badgeClass: "badge-gold",
-          title: res.item?.title || `ISBN ${ctx.isbn}`,
-          subtitle: "已记录，稍后可在「待补全」页面重查或导出",
-          actionLabel: "编辑记录",
-          onAction: () => openUnresolvedModal({ mode: "edit", item: res.item }),
-        });
+        if (res.item?.status === "resolved" && res.book) {
+          showToast(`该书已在书库中：${res.book.title}`);
+          renderRecentCard({
+            badge: "已在书库",
+            badgeClass: "badge-accent",
+            title: res.book.title,
+            subtitle: res.book.author || res.book.isbn,
+            book: res.book,
+          });
+        } else {
+          showToast("已记入「待补全」列表");
+          renderRecentCard({
+            badge: "待补全",
+            badgeClass: "badge-gold",
+            title: res.item?.title || `ISBN ${ctx.isbn}`,
+            subtitle: "已记录，稍后可在「待补全」页面重查或导出",
+            actionLabel: "编辑记录",
+            onAction: () => {
+              openFreshUnresolvedAction({
+                isbn: ctx.isbn,
+                isbn10: ctx.isbn10,
+                rawIsbn: ctx.rawIsbn,
+                providerErrors: ctx.providerErrors || [],
+              });
+            },
+          });
+        }
       }
       refreshUnresolved();
     } catch (err) {
@@ -1532,7 +1677,9 @@ function bindEvents() {
         showToast(`保存失败：${err.message}`);
       }
     } finally {
-      setUnresolvedActionsDisabled(false);
+      if (state.unresolvedContext === ctx || els.unresolvedModal.classList.contains("is-hidden")) {
+        setUnresolvedActionsDisabled(false);
+      }
     }
   });
 

@@ -83,6 +83,15 @@ export async function recordUnresolved(payload) {
   return parseJsonOrThrow(resp);
 }
 
+export async function attachBookToUnresolved(id, payload) {
+  const resp = await fetch(`/api/unresolved/${encodeURIComponent(id)}/book`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(resp);
+}
+
 export async function updateUnresolved(id, patch) {
   const resp = await fetch(`/api/unresolved/${encodeURIComponent(id)}`, {
     method: "PATCH",
