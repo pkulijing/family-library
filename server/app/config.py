@@ -44,6 +44,7 @@ def redact_proxy_url(value: str | None) -> str:
         at_idx = rest.rfind("@", 0, authority_end)
         if at_idx != -1:
             return f"{value[:scheme_sep + 3]}***@{rest[at_idx + 1:]}"
+        return "<invalid-proxy>"
     return value
 
 

@@ -7,9 +7,14 @@ import httpx
 import pytest
 import respx
 
-from app.config import _parse_positive_float, load_settings, validate_proxy_url
+from app.config import (
+    Settings,
+    _parse_positive_float,
+    load_settings,
+    redact_proxy_url,
+    validate_proxy_url,
+)
 from app.db import BookRepository
-from app.config import Settings
 from app.services.cover_store import CoverStore, is_allowed_cover_url
 from app.services.providers.base import BookMetadata, ProviderError
 from app.services.providers.chain import ProviderChain
@@ -362,6 +367,11 @@ def test_parse_positive_float_and_load_settings_env_branches(tmp_path, monkeypat
     # DEL char must be rejected by validate_proxy_url
     with pytest.raises(ValueError):
         validate_proxy_url("http://192.168.1.10\x7f:7897")
+
+    assert redact_proxy_url("http://alice:s3cr3t@192.168.1.10:99999") == "http://***@192.168.1.10:99999"
+    assert redact_proxy_url("http://alice:s3cr#t@192.168.1.10:7897") == "<invalid-proxy>"
+    assert redact_proxy_url("http://alice:p?ss@192.168.1.10:7897") == "<invalid-proxy>"
+    assert redact_proxy_url("http://alice:p/ss@192.168.1.10:7897") == "<invalid-proxy>"
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OPENLIBRARY_PROXY", "http://alice:s3cr3t@192.168.1.10:99999")
