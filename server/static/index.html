@@ -20,7 +20,7 @@
         <button type="button" class="nav-btn is-active" data-tab="scan">扫码录入</button>
         <button type="button" class="nav-btn" data-tab="shelf">我的书库 <span class="count-pill" id="header-count">0</span></button>
         <button type="button" class="nav-btn" data-tab="pending">待补全 <span class="count-pill" id="header-pending-count">0</span></button>
-        <button type="button" class="nav-btn" data-tab="settings">书架与主人</button>
+        <button type="button" class="nav-btn" data-tab="settings">设置</button>
       </nav>
     </div>
   </header>
@@ -195,19 +195,49 @@
       </div>
     </section>
 
-    <!-- 书架与主人管理 Tab -->
-    <section id="tab-settings" class="tab-panel" aria-label="书架与主人管理">
+    <!-- 设置与管理 Tab -->
+    <section id="tab-settings" class="tab-panel" aria-label="设置与管理">
       <div class="shelf-toolbar">
         <div class="shelf-header-row">
           <div>
-            <h1>书架与主人管理</h1>
-            <p class="subtitle">预设可选的书架位置与主人 / 购买人，并指定新书录入时的默认值</p>
+            <h1>设置与管理</h1>
+            <p class="subtitle">管理书架、主人默认值及外部数据源与代理配置</p>
           </div>
         </div>
         <div id="settings-unassigned-bar" class="unassigned-banner is-hidden"></div>
       </div>
 
       <div class="settings-grid">
+        <div class="settings-card settings-card-wide">
+          <div class="settings-card-head">
+            <div>
+              <h2>Open Library 数据源</h2>
+              <p class="subtitle">用于外文书查询及豆瓣未命中时的兜底；专用代理仅用于 Open Library 与其封面，不影响豆瓣直连</p>
+            </div>
+            <span id="ol-status-badge" class="badge badge-muted">加载中</span>
+          </div>
+          <form id="ol-settings-form" class="ol-settings-form" novalidate>
+            <div class="ol-toggle-row">
+              <label class="toggle-chip">
+                <input type="checkbox" id="ol-enabled-input" disabled>
+                <span>启用 Open Library 数据源</span>
+              </label>
+              <span id="ol-providers-hint" class="ol-providers-hint"></span>
+            </div>
+            <label class="field">
+              <span>专用 HTTP 代理地址（可选，留空为直连）</span>
+              <input id="ol-proxy-input" type="url" autocomplete="off" spellcheck="false" maxlength="256" placeholder="例如：http://192.168.1.10:7897" disabled>
+            </label>
+            <p class="ol-proxy-hint">在电脑代理软件中开启「允许局域网连接」并填写 http:// 混合端口（不支持 socks5://）。电脑关机时豆瓣仍直连不受影响，Open Library 会在几秒内快速跳过。</p>
+            <div id="ol-test-result" class="ol-feedback is-hidden" role="status" aria-live="polite"></div>
+            <div class="ol-settings-actions">
+              <button type="submit" id="btn-ol-save" class="btn btn-primary" disabled>保存设置</button>
+              <button type="button" id="btn-ol-test" class="btn btn-secondary" disabled>测试连通</button>
+              <button type="button" id="btn-ol-clear-proxy" class="btn btn-ghost" disabled>清空代理</button>
+            </div>
+          </form>
+        </div>
+
         <div class="settings-card">
           <div class="settings-card-head">
             <div>
@@ -273,7 +303,7 @@
         <circle cx="10" cy="12" r="2"/>
         <circle cx="18" cy="17" r="2"/>
       </svg>
-      <span>书架主人</span>
+      <span>设置</span>
     </button>
   </nav>
 

@@ -28,9 +28,13 @@
 | `DATA_DIR` | `data`（容器内为 `/app/data`） | SQLite 与封面缓存目录 |
 | `ISBN_WORK_API_KEY` | 空 | 可选，填写后启用 `isbn.work` 作为主数据源 |
 | `DOUBAN_ENABLED` | `true` | 是否启用豆瓣 ISBN 页面解析 |
-| `OPENLIBRARY_ENABLED` | `true` | 是否启用 Open Library API |
+| `OPENLIBRARY_ENABLED` | `true` | 是否启用 Open Library API（也可在网页「设置」中热配置，SQLite 优先） |
+| `OPENLIBRARY_PROXY` | 空 | 可选，Open Library 专用 HTTP 代理地址（如 `http://192.168.1.10:7897`，也可在网页「设置」中热配置） |
+| `OPENLIBRARY_CONNECT_TIMEOUT` | `3.0` | Open Library 连接超时秒数（电脑/代理不在线时快速跳过） |
 | `REQUEST_TIMEOUT` | `10.0` | 外部请求超时秒数 |
 | `DOUBAN_MIN_INTERVAL` | `0.8` | 豆瓣请求最小间隔秒数 |
+
+> **提示**：Open Library 的开关与专用 HTTP 代理可在网页「设置」标签页中热配置并即时生效（持久化到 `data/library.db`，无需修改 Docker Compose 或重启容器），并提供「测试连通」按钮验证代理是否可用；该代理仅作用于 Open Library API 及其封面（含 `archive.org` 重定向），不会影响豆瓣直连。
 
 ## 本地开发
 

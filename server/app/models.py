@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from .config import validate_proxy_url
+
 
 class ReadingStatus(str, Enum):
     unread = "unread"
@@ -460,6 +462,43 @@ class LookupResponse(BaseModel):
     metadata: BookMetadataOut | None = None
     unresolved: UnresolvedIsbnOut | None = None
     provider_errors: list[str] = Field(default_factory=list)
+
+
+class OpenLibrarySettingsOut(BaseModel):
+    enabled: bool
+    proxy: str | None = None
+    connect_timeout: float
+    env_default_enabled: bool
+    env_default_proxy: str | None = None
+    active_providers: list[str] = Field(default_factory=list)
+
+
+class OpenLibrarySettingsUpdate(BaseModel):
+    enabled: bool | None = None
+    proxy: str | None = None
+
+    @field_validator("proxy")
+    @classmethod
+    def check_proxy(cls, value: str | None) -> str | None:
+        return validate_proxy_url(value)
+
+
+class OpenLibraryTestRequest(BaseModel):
+    proxy: str | None = None
+
+    @field_validator("proxy")
+    @classmethod
+    def check_proxy(cls, value: str | None) -> str | None:
+        return validate_proxy_url(value)
+
+
+class OpenLibraryTestResponse(BaseModel):
+    ok: bool
+    via_proxy: bool
+    proxy: str | None = None
+    latency_ms: int
+    message: str
+    sample_title: str | None = None
 
 
 def row_to_option_out(row: dict) -> OptionOut:

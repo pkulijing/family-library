@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -13,26 +13,13 @@ from .db import BookRepository
 from .routers import books as books_router
 from .routers import lookup as lookup_router
 from .routers import options as options_router
+from .routers import settings as settings_router
 from .routers import unresolved as unresolved_router
 from .services.cover_store import CoverStore
-from .services.providers.base import MetadataProvider
 from .services.providers.chain import ProviderChain
-from .services.providers.douban import DoubanProvider
-from .services.providers.isbn_work import IsbnWorkProvider
-from .services.providers.openlibrary import OpenLibraryProvider
+from .services.providers.runtime import ProviderRuntime
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-
-
-def _build_default_providers(settings: Settings, client: httpx.AsyncClient) -> ProviderChain:
-    providers: list[MetadataProvider] = []
-    if settings.isbn_work_api_key:
-        providers.append(IsbnWorkProvider(client, settings.isbn_work_api_key))
-    if settings.douban_enabled:
-        providers.append(DoubanProvider(client, min_interval=settings.douban_min_interval))
-    if settings.openlibrary_enabled:
-        providers.append(OpenLibraryProvider(client))
-    return ProviderChain(providers)
 
 
 def create_app(
@@ -48,36 +35,49 @@ def create_app(
     owns_http_client = provider_chain is None or cover_store is None
     http_client = httpx.AsyncClient(timeout=cfg.request_timeout) if owns_http_client else None
 
-    active_chain = provider_chain or _build_default_providers(cfg, http_client)  # type: ignore[arg-type]
+    application = FastAPI(title="家庭图书馆", version="0.2.0")
+
+    def _on_chain_updated(new_chain: ProviderChain) -> None:
+        application.state.provider_chain = new_chain
+
+    runtime = ProviderRuntime(
+        settings=cfg,
+        repo=repo,
+        default_client=http_client,
+        custom_provider_chain=provider_chain,
+        on_chain_updated=_on_chain_updated,
+    )
     active_cover_store = cover_store or CoverStore(
         cfg.covers_dir,
         timeout=cfg.request_timeout,
         client=http_client,
+        openlibrary_client_provider=runtime.acquire_openlibrary_client,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
         repo.close()
-        if http_client is not None:
-            await http_client.aclose()
+        await runtime.aclose()
 
-    application = FastAPI(title="家庭图书馆", version="0.2.0", lifespan=lifespan)
+    application.router.lifespan_context = lifespan
     application.state.settings = cfg
     application.state.repo = repo
-    application.state.provider_chain = active_chain
+    application.state.provider_runtime = runtime
+    application.state.provider_chain = runtime.provider_chain
     application.state.cover_store = active_cover_store
 
     @application.get("/api/health")
-    def health() -> dict:
+    def health(request: Request) -> dict:
         return {
             "status": "ok",
-            "providers": active_chain.provider_names,
+            "providers": request.app.state.provider_chain.provider_names,
         }
 
     application.include_router(lookup_router.router)
     application.include_router(books_router.router)
     application.include_router(options_router.router)
+    application.include_router(settings_router.router)
     application.include_router(unresolved_router.router)
 
     application.mount("/covers", StaticFiles(directory=str(cfg.covers_dir)), name="covers")

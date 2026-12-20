@@ -252,6 +252,11 @@ h2 {
   color: #3a5a73;
 }
 
+.badge-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .btn-sm {
   padding: 6px 10px;
   font-size: 0.82rem;
@@ -505,6 +510,14 @@ textarea:focus {
   border-radius: 10px;
   background: var(--danger-soft);
   color: var(--danger);
+  font-size: 0.88rem;
+}
+
+.inline-success {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
   font-size: 0.88rem;
 }
 
@@ -877,6 +890,49 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.settings-card-wide {
+  grid-column: 1 / -1;
+}
+
+.ol-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ol-toggle-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.ol-toggle-row .toggle-chip {
+  margin-left: 0;
+}
+
+.ol-providers-hint {
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.ol-proxy-hint {
+  margin: -4px 0 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.ol-feedback {
+  margin-top: 0;
+}
+
+.ol-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .settings-card-head {
@@ -1397,7 +1453,8 @@ textarea:focus {
     padding: 8px 10px;
   }
 
-  .pending-actions .btn {
+  .pending-actions .btn,
+  .ol-settings-actions .btn {
     flex: 1 1 auto;
     font-size: 0.84rem;
     padding: 8px 10px;

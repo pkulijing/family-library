@@ -9,14 +9,17 @@ import {
   deleteUnresolved,
   enrichUnresolved,
   getBook,
+  getOpenLibrarySettings,
   listBooks,
   listOptions,
   listUnresolved,
   lookupIsbn,
   recordUnresolved,
   retryUnresolved,
+  testOpenLibraryConnection,
   unresolvedExportUrl,
   updateBook,
+  updateOpenLibrarySettings,
   updateOption,
   updateUnresolved,
 } from "./api.js";
@@ -67,6 +70,11 @@ const state = {
   batchSubmitting: false,
   booksReqSeq: 0,
   optionsReqSeq: 0,
+  olSettings: null,
+  olSettingsReqSeq: 0,
+  olSettingsDirty: false,
+  olSettingsSaving: false,
+  olSettingsTesting: false,
   detailSessionSeq: 0,
   pendingMetadata: null,
   pendingEnrichItem: null,
@@ -125,6 +133,15 @@ const els = {
   btnEmptyGoScan: document.getElementById("btn-empty-go-scan"),
 
   settingsUnassignedBar: document.getElementById("settings-unassigned-bar"),
+  olStatusBadge: document.getElementById("ol-status-badge"),
+  olSettingsForm: document.getElementById("ol-settings-form"),
+  olEnabledInput: document.getElementById("ol-enabled-input"),
+  olProvidersHint: document.getElementById("ol-providers-hint"),
+  olProxyInput: document.getElementById("ol-proxy-input"),
+  olTestResult: document.getElementById("ol-test-result"),
+  btnOlSave: document.getElementById("btn-ol-save"),
+  btnOlTest: document.getElementById("btn-ol-test"),
+  btnOlClearProxy: document.getElementById("btn-ol-clear-proxy"),
   settingsShelfDefaultBadge: document.getElementById("settings-shelf-default-badge"),
   settingsOwnerDefaultBadge: document.getElementById("settings-owner-default-badge"),
   addShelfForm: document.getElementById("add-shelf-form"),
@@ -522,7 +539,7 @@ function updateBatchUI() {
   const hasOptions = getOptionItems("shelf").length > 0 || getOptionItems("owner").length > 0;
   els.batchHint.textContent = hasOptions
     ? "点击卡片勾选，按住 Shift 可区间选择"
-    : "尚未预设书架或主人选项，可前往「书架与主人」添加，或先使用清空";
+    : "尚未预设书架或主人选项，可前往「设置」添加，或先使用清空";
 
   const hasChange =
     els.batchShelfSelect.value !== BATCH_KEEP || els.batchOwnerSelect.value !== BATCH_KEEP;
@@ -814,6 +831,122 @@ async function refreshOptions() {
   }
 }
 
+function updateOpenLibraryButtons() {
+  const loaded = state.olSettings !== null;
+  const busy = state.olSettingsSaving || state.olSettingsTesting;
+  els.olEnabledInput.disabled = busy || !loaded;
+  els.olProxyInput.disabled = busy || !loaded;
+  els.btnOlSave.disabled = busy || !loaded;
+  els.btnOlTest.disabled = busy || !loaded;
+  els.btnOlClearProxy.disabled = busy || !loaded;
+  els.btnOlSave.textContent = state.olSettingsSaving ? "保存中…" : "保存设置";
+  els.btnOlTest.textContent = state.olSettingsTesting ? "测试中…" : "测试连通";
+}
+
+function clearOpenLibraryResult() {
+  els.olTestResult.textContent = "";
+  els.olTestResult.className = "ol-feedback is-hidden";
+}
+
+function showOpenLibraryResult(kind, text) {
+  els.olTestResult.textContent = text;
+  els.olTestResult.className = `ol-feedback ${kind === "success" ? "inline-success" : "inline-alert"}`;
+}
+
+function renderOpenLibrarySettings({ syncInputs = false } = {}) {
+  const data = state.olSettings;
+  if (!data) {
+    els.olStatusBadge.textContent = "加载中";
+    els.olStatusBadge.className = "badge badge-muted";
+    els.olProvidersHint.textContent = "";
+    updateOpenLibraryButtons();
+    return;
+  }
+
+  if (data.enabled && data.proxy) {
+    els.olStatusBadge.textContent = "已启用 · 走代理";
+    els.olStatusBadge.className = "badge badge-accent";
+  } else if (data.enabled) {
+    els.olStatusBadge.textContent = "已启用 · 直连";
+    els.olStatusBadge.className = "badge badge-gold";
+  } else {
+    els.olStatusBadge.textContent = "已关闭";
+    els.olStatusBadge.className = "badge badge-muted";
+  }
+
+  const labels = (data.active_providers || []).map((name) => SOURCE_LABELS[name] || name);
+  els.olProvidersHint.textContent = labels.length
+    ? `当前启用数据源：${labels.join(" → ")}`
+    : "当前未启用任何外部数据源";
+
+  if (syncInputs) {
+    els.olEnabledInput.checked = Boolean(data.enabled);
+    els.olProxyInput.value = data.proxy || "";
+  }
+  updateOpenLibraryButtons();
+}
+
+async function refreshOpenLibrarySettings({ forceSync = false } = {}) {
+  const seq = ++state.olSettingsReqSeq;
+  try {
+    const data = await getOpenLibrarySettings();
+    if (seq !== state.olSettingsReqSeq) return;
+    state.olSettings = data;
+    const shouldSync = forceSync || !state.olSettingsDirty;
+    renderOpenLibrarySettings({ syncInputs: shouldSync });
+  } catch (err) {
+    if (seq === state.olSettingsReqSeq) {
+      if (state.olSettings === null) {
+        els.olStatusBadge.textContent = "加载失败";
+        els.olStatusBadge.className = "badge badge-danger";
+        updateOpenLibraryButtons();
+      }
+      showToast(`加载 Open Library 设置失败：${err.message}`);
+    }
+  }
+}
+
+async function saveOpenLibrarySettings() {
+  if (!state.olSettings || state.olSettingsSaving || state.olSettingsTesting) return;
+  const enabled = els.olEnabledInput.checked;
+  const proxy = els.olProxyInput.value.trim();
+
+  state.olSettingsSaving = true;
+  updateOpenLibraryButtons();
+  try {
+    const data = await updateOpenLibrarySettings({ enabled, proxy });
+    state.olSettings = data;
+    state.olSettingsDirty = false;
+    state.olSettingsReqSeq += 1;
+    clearOpenLibraryResult();
+    renderOpenLibrarySettings({ syncInputs: true });
+    showToast("已保存 Open Library 设置");
+  } catch (err) {
+    showOpenLibraryResult("error", `保存失败：${err.message}`);
+  } finally {
+    state.olSettingsSaving = false;
+    updateOpenLibraryButtons();
+  }
+}
+
+async function runOpenLibraryTest() {
+  if (state.olSettingsSaving || state.olSettingsTesting) return;
+  const proxy = els.olProxyInput.value.trim();
+
+  state.olSettingsTesting = true;
+  clearOpenLibraryResult();
+  updateOpenLibraryButtons();
+  try {
+    const res = await testOpenLibraryConnection({ proxy });
+    showOpenLibraryResult(res.ok ? "success" : "error", res.message);
+  } catch (err) {
+    showOpenLibraryResult("error", `测试失败：${err.message}`);
+  } finally {
+    state.olSettingsTesting = false;
+    updateOpenLibraryButtons();
+  }
+}
+
 async function applyBatchUpdate() {
   if (state.batchSubmitting) return;
   const bookIds = [...state.selectedBookIds];
@@ -881,6 +1014,7 @@ function switchTab(tab) {
       scanner.pause();
     }
     refreshOptions();
+    refreshOpenLibrarySettings();
   } else if (tab === "scan") {
     if (scanner.running && scanner.paused) {
       if (!hasOpenModal() && !isRetryBusy()) {
@@ -2554,6 +2688,36 @@ function bindEvents() {
     }
   });
 
+  els.olEnabledInput.addEventListener("change", () => {
+    if (state.olSettings === null) return;
+    state.olSettingsDirty = true;
+    clearOpenLibraryResult();
+  });
+
+  els.olProxyInput.addEventListener("input", () => {
+    if (state.olSettings === null) return;
+    state.olSettingsDirty = true;
+    clearOpenLibraryResult();
+  });
+
+  els.olSettingsForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveOpenLibrarySettings();
+  });
+
+  els.btnOlTest.addEventListener("click", () => {
+    if (state.olSettings === null) return;
+    runOpenLibraryTest();
+  });
+
+  els.btnOlClearProxy.addEventListener("click", () => {
+    if (state.olSettings === null) return;
+    els.olProxyInput.value = "";
+    state.olSettingsDirty = true;
+    clearOpenLibraryResult();
+    els.olProxyInput.focus();
+  });
+
   els.statusChips.forEach((chip) => {
     chip.addEventListener("click", () => {
       state.filterStatus = chip.dataset.status || "";
@@ -2585,6 +2749,8 @@ function bindEvents() {
 }
 
 bindEvents();
+renderOpenLibrarySettings();
 refreshOptions();
+refreshOpenLibrarySettings();
 refreshBooks();
 refreshUnresolved();

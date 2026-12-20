@@ -301,6 +301,70 @@ class BookRepository:
         with self._lock:
             self._conn.close()
 
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM app_meta WHERE key = ?",
+                (key,),
+            ).fetchone()
+        return row["value"] if row is not None else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)",
+                    (key, value),
+                )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def get_openlibrary_settings(
+        self,
+        *,
+        default_enabled: bool,
+        default_proxy: str | None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value FROM app_meta WHERE key IN ('openlibrary_enabled', 'openlibrary_proxy')"
+            ).fetchall()
+        values = {row["key"]: row["value"] for row in rows}
+        if "openlibrary_enabled" in values:
+            enabled = values["openlibrary_enabled"] == "1"
+        else:
+            enabled = default_enabled
+        if "openlibrary_proxy" in values:
+            proxy = values["openlibrary_proxy"].strip() or None
+        else:
+            proxy = default_proxy
+        return {"enabled": enabled, "proxy": proxy}
+
+    def save_openlibrary_settings(
+        self,
+        *,
+        enabled: bool,
+        proxy: str | None,
+    ) -> dict[str, Any]:
+        cleaned_proxy = proxy.strip() if isinstance(proxy, str) else ""
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('openlibrary_enabled', ?)",
+                    ("1" if enabled else "0",),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('openlibrary_proxy', ?)",
+                    (cleaned_proxy,),
+                )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return {"enabled": enabled, "proxy": cleaned_proxy or None}
+
     def list_books(
         self,
         q: str | None = None,

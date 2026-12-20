@@ -648,3 +648,36 @@ def test_filter_by_owner_unassigned_and_batch_update_chunked(tmp_path):
         assert len(repo.list_books(shelf="总库", owner="全家")) == 450
     finally:
         repo.close()
+
+
+def test_openlibrary_settings_meta_override_and_clear(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        # Falls back to env defaults when unset in DB
+        assert repo.get_openlibrary_settings(
+            default_enabled=True,
+            default_proxy="http://192.168.1.10:7897",
+        ) == {"enabled": True, "proxy": "http://192.168.1.10:7897"}
+
+        # Saving explicit empty proxy overrides non-empty env default to None
+        saved = repo.save_openlibrary_settings(enabled=False, proxy="")
+        assert saved == {"enabled": False, "proxy": None}
+        assert repo.get_openlibrary_settings(
+            default_enabled=True,
+            default_proxy="http://192.168.1.10:7897",
+        ) == {"enabled": False, "proxy": None}
+
+        # Updating back to enabled with proxy persists accurately
+        saved2 = repo.save_openlibrary_settings(
+            enabled=True,
+            proxy="http://192.168.1.20:7897",
+        )
+        assert saved2 == {"enabled": True, "proxy": "http://192.168.1.20:7897"}
+        assert repo.get_meta("openlibrary_enabled") == "1"
+        assert repo.get_meta("openlibrary_proxy") == "http://192.168.1.20:7897"
+        assert repo.get_openlibrary_settings(
+            default_enabled=False,
+            default_proxy=None,
+        ) == {"enabled": True, "proxy": "http://192.168.1.20:7897"}
+    finally:
+        repo.close()

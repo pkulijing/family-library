@@ -858,3 +858,141 @@ def test_options_api_defaults_batch_update_and_export(tmp_path):
         )
         assert unres_again.status_code == 201
         assert unres_again.json()["item"]["shelf"] == "书房A"
+
+
+def test_openlibrary_settings_api_hot_reload_and_persistence(tmp_path):
+    import httpx
+    import respx
+
+    db_settings = Settings(
+        data_dir=tmp_path,
+        douban_enabled=True,
+        openlibrary_enabled=True,
+        openlibrary_proxy=None,
+        openlibrary_connect_timeout=2.5,
+        douban_min_interval=0.0,
+    )
+
+    with respx.mock(assert_all_called=False) as router:
+        douban_route = router.get("https://book.douban.com/isbn/9780131103627/").mock(
+            return_value=httpx.Response(404)
+        )
+        ol_route = router.get("https://openlibrary.org/api/books").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "ISBN:9780131103627": {
+                        "title": "The C Programming Language",
+                        "authors": [{"name": "Brian W. Kernighan"}],
+                    }
+                },
+            )
+        )
+
+        app1 = create_app(settings=db_settings)
+        with TestClient(app1) as client:
+            initial = client.get("/api/settings/openlibrary")
+            assert initial.status_code == 200
+            assert initial.json() == {
+                "enabled": True,
+                "proxy": None,
+                "connect_timeout": 2.5,
+                "env_default_enabled": True,
+                "env_default_proxy": None,
+                "active_providers": ["douban", "openlibrary"],
+            }
+            assert client.get("/api/health").json()["providers"] == ["douban", "openlibrary"]
+
+            # Invalid proxy inputs rejected with 422
+            for bad_proxy in ["socks5://192.168.1.10:7897", "192.168.1.10:7897"]:
+                bad_resp = client.patch("/api/settings/openlibrary", json={"proxy": bad_proxy})
+                assert bad_resp.status_code == 422, bad_proxy
+
+            # Disable Open Library -> hot reloads /api/health and skips OL during lookup
+            disabled = client.patch("/api/settings/openlibrary", json={"enabled": False})
+            assert disabled.status_code == 200
+            assert disabled.json()["enabled"] is False
+            assert disabled.json()["active_providers"] == ["douban"]
+            assert client.get("/api/health").json()["providers"] == ["douban"]
+
+            miss = client.get("/api/lookup/9780131103627")
+            assert miss.status_code == 200
+            assert miss.json()["status"] == "not_found"
+            assert ol_route.call_count == 0
+            assert douban_route.call_count == 1
+
+            # Re-enable with proxy -> hot reloads and succeeds on lookup
+            reenabled = client.patch(
+                "/api/settings/openlibrary",
+                json={"enabled": True, "proxy": "http://192.168.1.10:7897/"},
+            )
+            assert reenabled.status_code == 200
+            assert reenabled.json()["enabled"] is True
+            assert reenabled.json()["proxy"] == "http://192.168.1.10:7897"
+            assert reenabled.json()["active_providers"] == ["douban", "openlibrary"]
+            assert client.get("/api/health").json()["providers"] == ["douban", "openlibrary"]
+
+            hit = client.get("/api/lookup/9780131103627")
+            assert hit.status_code == 200
+            assert hit.json()["status"] == "fetched"
+            assert hit.json()["metadata"]["source"] == "openlibrary"
+            assert ol_route.call_count == 1
+
+            # Export does not include deployment proxy config
+            exported = client.get("/api/export")
+            assert exported.status_code == 200
+            assert "192.168.1.10:7897" not in exported.text
+
+            # Connectivity test: mocked 200 succeeds
+            ok_test = client.post("/api/settings/openlibrary/test", json={})
+            assert ok_test.status_code == 200
+            assert ok_test.json()["ok"] is True
+            assert ok_test.json()["via_proxy"] is True
+            assert ok_test.json()["proxy"] == "http://192.168.1.10:7897"
+            assert ok_test.json()["sample_title"] == "The C Programming Language"
+
+            # Explicit empty proxy overrides saved proxy for direct test
+            direct_test = client.post("/api/settings/openlibrary/test", json={"proxy": ""})
+            assert direct_test.status_code == 200
+            assert direct_test.json()["ok"] is True
+            assert direct_test.json()["via_proxy"] is False
+            assert direct_test.json()["proxy"] is None
+
+            # Mocked ProxyError & ConnectTimeout return HTTP 200 with ok=False diagnostics
+            ol_route.mock(side_effect=httpx.ProxyError("proxy down"))
+            proxy_err = client.post("/api/settings/openlibrary/test", json={})
+            assert proxy_err.status_code == 200
+            assert proxy_err.json()["ok"] is False
+            assert "代理" in proxy_err.json()["message"]
+
+            ol_route.mock(side_effect=httpx.ConnectTimeout("timeout"))
+            timeout_err = client.post("/api/settings/openlibrary/test", json={"proxy": ""})
+            assert timeout_err.status_code == 200
+            assert timeout_err.json()["ok"] is False
+            assert "直连 Open Library 超时" in timeout_err.json()["message"]
+
+        # Persists across a fresh app instance on the same SQLite DB
+        app2 = create_app(settings=db_settings)
+        with TestClient(app2) as client2:
+            persisted = client2.get("/api/settings/openlibrary")
+            assert persisted.status_code == 200
+            assert persisted.json()["enabled"] is True
+            assert persisted.json()["proxy"] == "http://192.168.1.10:7897"
+
+            # Clearing proxy persists as None across restart
+            cleared = client2.patch("/api/settings/openlibrary", json={"proxy": ""})
+            assert cleared.status_code == 200
+            assert cleared.json()["proxy"] is None
+
+        app3 = create_app(
+            settings=Settings(
+                data_dir=tmp_path,
+                openlibrary_enabled=True,
+                openlibrary_proxy="http://env-proxy:7897",
+            )
+        )
+        with TestClient(app3) as client3:
+            after_clear = client3.get("/api/settings/openlibrary")
+            assert after_clear.status_code == 200
+            assert after_clear.json()["proxy"] is None
+            assert after_clear.json()["env_default_proxy"] == "http://env-proxy:7897"

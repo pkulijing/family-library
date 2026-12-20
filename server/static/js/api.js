@@ -123,6 +123,29 @@ export async function deleteOption(id) {
   }
 }
 
+export async function getOpenLibrarySettings() {
+  const resp = await fetch("/api/settings/openlibrary");
+  return parseJsonOrThrow(resp);
+}
+
+export async function updateOpenLibrarySettings(payload) {
+  const resp = await fetch("/api/settings/openlibrary", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(resp);
+}
+
+export async function testOpenLibraryConnection(payload = {}) {
+  const resp = await fetch("/api/settings/openlibrary/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(resp);
+}
+
 export async function listUnresolved({ status = "pending", q = "" } = {}) {
   const params = new URLSearchParams();
   if (status) params.set("status", status);

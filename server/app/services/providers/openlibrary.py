@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+
 import httpx
 
 from ...isbn import isbn13_to_isbn10
 from .base import BookMetadata, ProviderError
 
 _USER_AGENT = "family-library/0.2"
+
+ClientProvider = Callable[[], AbstractAsyncContextManager[httpx.AsyncClient]]
 
 
 def parse_openlibrary_json(payload: dict, isbn: str) -> BookMetadata | None:
@@ -77,8 +82,16 @@ def parse_openlibrary_json(payload: dict, isbn: str) -> BookMetadata | None:
 class OpenLibraryProvider:
     name = "openlibrary"
 
-    def __init__(self, client: httpx.AsyncClient) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None = None,
+        *,
+        client_provider: ClientProvider | None = None,
+    ) -> None:
+        if (client is None) == (client_provider is None):
+            raise ValueError("必须且只能提供 client 或 client_provider 之一")
         self._client = client
+        self._client_provider = client_provider
 
     async def fetch_by_isbn(self, isbn: str) -> BookMetadata | None:
         isbn10 = isbn13_to_isbn10(isbn)
@@ -87,11 +100,20 @@ class OpenLibraryProvider:
             f"https://openlibrary.org/api/books"
             f"?bibkeys={bibkeys}&format=json&jscmd=data"
         )
-        resp = await self._client.get(
-            url,
-            headers={"User-Agent": _USER_AGENT},
-            follow_redirects=True,
-        )
+        if self._client_provider is not None:
+            async with self._client_provider() as client:
+                resp = await client.get(
+                    url,
+                    headers={"User-Agent": _USER_AGENT},
+                    follow_redirects=True,
+                )
+        else:
+            assert self._client is not None
+            resp = await self._client.get(
+                url,
+                headers={"User-Agent": _USER_AGENT},
+                follow_redirects=True,
+            )
         if resp.status_code == 404:
             return None
         if resp.status_code >= 400:
