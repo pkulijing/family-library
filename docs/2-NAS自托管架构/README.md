@@ -1,0 +1,94 @@
+# 家庭图书馆 Round 2：NAS 自托管 + Web/PWA
+
+将项目重构为**单容器 NAS 后端 + 移动优先 Web/PWA 前端**，核心入口保持 **ISBN 扫码录入**（不引入大模型视觉识别）。
+
+原有 Round 1 未提交的 Flutter 工程文件已清理，历史文档保留在 `docs/1-Flutter迁移与NLC接入/`。
+
+## 架构概览
+
+- **后端（`server/app/`）**：Python 3.12 + FastAPI + SQLite（WAL 模式）+ `httpx` + `beautifulsoup4`。
+- **统一数据目录（`DATA_DIR`）**：
+  - `library.db`：藏书主库（`isbn` 设 `UNIQUE` 约束，由 SQLite 强保证去重）
+  - `covers/`：入库时自动下载并缓存的封面图（豆瓣图片下载时自动带 `Referer`，避免 403 与链接失效）
+- **数据源瀑布流（`ProviderChain`）**：
+  1. 本地 SQLite（命中直接返回 `already_exists`，零网络请求）
+  2. `isbn.work`（仅当配置 `ISBN_WORK_API_KEY` 时启用，自动排在首位）
+  3. 中文 ISBN（`9787` / `9797` 开头）：豆瓣（含评分、标签 `criteria`、简介、封面）→ Open Library
+  4. 非中文 ISBN：Open Library（含 `subjects` 标签）→ 豆瓣
+  5. 全部未命中或失败时，前端自动降级到手动录入表单（预填 ISBN）
+- **前端（`server/static/`）**：零构建原生 HTML/CSS/ES Modules + PWA manifest。
+  - 优先使用浏览器原生 `BarcodeDetector`（`ean_13` + 校验位过滤 + 2 秒防抖 + 可选连扫自动入库）
+  - 不支持原生引擎时自动回退至本地内置的 `html5-qrcode`
+  - 摄像头不可用或使用外接 USB 扫码枪时，随时可通过下方输入框回车查询
+
+## 环境变量
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `DATA_DIR` | `data`（容器内为 `/app/data`） | SQLite 与封面缓存目录 |
+| `ISBN_WORK_API_KEY` | 空 | 可选，填写后启用 `isbn.work` 作为主数据源 |
+| `DOUBAN_ENABLED` | `true` | 是否启用豆瓣 ISBN 页面解析 |
+| `OPENLIBRARY_ENABLED` | `true` | 是否启用 Open Library API |
+| `REQUEST_TIMEOUT` | `10.0` | 外部请求超时秒数 |
+| `DOUBAN_MIN_INTERVAL` | `0.8` | 豆瓣请求最小间隔秒数 |
+
+## 本地开发
+
+```bash
+cd server
+uv sync
+DATA_DIR=../data uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+运行测试：
+
+```bash
+cd server
+uv run pytest -v
+```
+
+## GitHub Actions → 阿里云 ACR 自动构建
+
+无需在阿里云 ACR 控制台绑定 GitHub 代码源/自动构建，直接由 [`.github/workflows/docker.yml`](../../.github/workflows/docker.yml) 在 GitHub Actions 上跑测试、构建 `linux/amd64` + `linux/arm64` 双架构镜像并推送至阿里云 ACR：
+
+`crpi-yv7aerydikiw3lai.cn-beijing.personal.cr.aliyuncs.com/pkulijing-dev/family-library`
+
+在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加以下两个 Secrets：
+
+- `ACR_USERNAME`：阿里云 ACR「访问凭证」中的用户名
+- `ACR_PASSWORD`：阿里云 ACR「访问凭证」中设置的固定密码
+
+配置完成后执行 `git push`，GitHub Actions 即会自动推送 `:latest` 与 `:sha-<短哈希>` 标签的镜像。
+
+## 极空间 NAS Docker Compose 部署
+
+1. 如果 ACR 仓库设为**公开**，极空间无需配置任何账号密码；若为**私有**，先在极空间 Docker 镜像仓库设置中添加 `crpi-yv7aerydikiw3lai.cn-beijing.personal.cr.aliyuncs.com` 与对应账号/固定密码。
+2. 在极空间 Docker → Compose → 创建项目，直接粘贴以下内容并启动（无需上传源码，无需 `build`）：
+
+```yaml
+services:
+  family-library:
+    image: crpi-yv7aerydikiw3lai.cn-beijing.personal.cr.aliyuncs.com/pkulijing-dev/family-library:latest
+    container_name: family-library
+    ports:
+      - "8000:8000"
+    volumes:
+      - /SATA存储11/Project/family-library/data:/app/data
+    environment:
+      - DATA_DIR=/app/data
+      # 可选：填写 isbn.work 的 appKey 后自动成为第一优先级数据源
+      # - ISBN_WORK_API_KEY=your_key_here
+    restart: unless-stopped
+```
+
+迁移本地测试数据时，直接把本机 `data/` 目录里的 `library.db` 和 `covers/` 拷贝到 `/SATA存储11/Project/family-library/data/` 即可；也可以随时在网页「我的书库」点击「导出 JSON」（`GET /api/export`）备份书单。
+
+## Tailscale HTTPS 配置（手机摄像头扫码必需）
+
+Android Chrome 仅在 **HTTPS**（或 `localhost`）下允许网页调用摄像头。在宿主/NAS 上执行：
+
+```bash
+tailscale serve --bg 8000
+```
+
+并确认手机端 Tailscale App 已开启 **Use Tailscale DNS**，之后打开分配的 `https://<hostname>.<tailnet>.ts.net/` 即可调用后置摄像头扫码并「添加到主屏幕」。

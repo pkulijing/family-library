@@ -1,0 +1,35 @@
+{
+  "ISBN:9780131103627": {
+    "url": "https://openlibrary.org/books/OL2030445M/The_C_Programming_Language",
+    "key": "/books/OL2030445M",
+    "title": "The C Programming Language",
+    "subtitle": "2nd Edition",
+    "authors": [
+      {
+        "name": "Brian W. Kernighan"
+      },
+      {
+        "name": "Dennis M. Ritchie"
+      }
+    ],
+    "publishers": [
+      {
+        "name": "Prentice Hall"
+      }
+    ],
+    "publish_date": "1988",
+    "number_of_pages": 272,
+    "subjects": [
+      {
+        "name": "C (Computer program language)"
+      },
+      {
+        "name": "Computer programming"
+      }
+    ],
+    "cover": {
+      "medium": "https://covers.openlibrary.org/b/id/8231990-M.jpg",
+      "large": "https://covers.openlibrary.org/b/id/8231990-L.jpg"
+    }
+  }
+}

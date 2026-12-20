@@ -1,0 +1,16 @@
+.git
+android
+build
+.dart_tool
+.idea
+lib
+test
+pubspec.*
+docs
+data
+server/.venv
+**/__pycache__
+server/tests
+.claude
+.pytest_cache
+.env

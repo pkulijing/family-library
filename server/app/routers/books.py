@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
+
+from ..db import DuplicateIsbnError
+from ..isbn import InvalidIsbnError, canonicalize_isbn
+from ..models import BookCreate, BookOut, BookUpdate, ReadingStatus, row_to_book_out
+
+router = APIRouter(prefix="/api", tags=["books"])
+
+
+@router.get("/books")
+def list_books(
+    request: Request,
+    q: str | None = Query(default=None),
+    status: ReadingStatus | None = Query(default=None),
+    shelf: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
+) -> dict:
+    repo = request.app.state.repo
+    rows = repo.list_books(
+        q=q,
+        status=status.value if status is not None else None,
+        shelf=shelf,
+        tag=tag,
+    )
+    items = [row_to_book_out(row) for row in rows]
+    return {
+        "items": items,
+        "total": len(items),
+        "shelves": repo.list_shelves(),
+        "tags": repo.list_tags(),
+        "stats": repo.stats(),
+    }
+
+
+@router.post("/books", response_model=BookOut, status_code=201)
+async def create_book(payload: BookCreate, request: Request) -> BookOut | JSONResponse:
+    try:
+        isbn = canonicalize_isbn(payload.isbn)
+    except InvalidIsbnError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    repo = request.app.state.repo
+    cover_store = request.app.state.cover_store
+
+    record = payload.model_dump()
+    record["isbn"] = isbn
+    record["status"] = payload.status.value
+    record["source"] = payload.source or "manual"
+    record["cover_file"] = None
+
+    try:
+        created = repo.create(record)
+    except DuplicateIsbnError as exc:
+        existing_out = (
+            row_to_book_out(exc.existing_book).model_dump()
+            if exc.existing_book is not None
+            else None
+        )
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "这本书已在你的图书馆",
+                "existing_book": existing_out,
+            },
+        )
+
+    if payload.cover_url:
+        cover_file = await cover_store.download_and_save(isbn, payload.cover_url)
+        if cover_file:
+            updated = repo.set_cover_file(created["id"], cover_file)
+            if updated is not None:
+                created = updated
+
+    return row_to_book_out(created)
+
+
+@router.get("/books/{book_id}", response_model=BookOut)
+def get_book(book_id: int, request: Request) -> BookOut:
+    row = request.app.state.repo.get_by_id(book_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="未找到该书")
+    return row_to_book_out(row)
+
+
+@router.patch("/books/{book_id}", response_model=BookOut)
+def update_book(book_id: int, payload: BookUpdate, request: Request) -> BookOut:
+    patch = payload.model_dump(exclude_unset=True)
+    if "status" in patch and patch["status"] is not None:
+        status_val = patch["status"]
+        patch["status"] = status_val.value if isinstance(status_val, ReadingStatus) else status_val
+
+    updated = request.app.state.repo.update(book_id, patch)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="未找到该书")
+    return row_to_book_out(updated)
+
+
+@router.delete("/books/{book_id}", status_code=204)
+def delete_book(book_id: int, request: Request) -> Response:
+    deleted = request.app.state.repo.delete(book_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="未找到该书")
+    request.app.state.cover_store.remove(deleted.get("cover_file"))
+    return Response(status_code=204)
+
+
+@router.get("/export")
+def export_books(request: Request) -> JSONResponse:
+    rows = request.app.state.repo.list_books()
+    books = [row_to_book_out(row).model_dump() for row in rows]
+    payload = {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "count": len(books),
+        "books": books,
+    }
+    return JSONResponse(
+        content=payload,
+        headers={
+            "Content-Disposition": 'attachment; filename="family-library-export.json"',
+        },
+    )

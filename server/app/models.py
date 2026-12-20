@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+from enum import Enum
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class ReadingStatus(str, Enum):
+    unread = "unread"
+    reading = "reading"
+    read_keep = "read_keep"
+    read_sell = "read_sell"
+    collect = "collect"
+
+
+def normalize_tags(raw: list[str] | None) -> list[str]:
+    if not raw:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        tag = str(item).strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            result.append(tag)
+    return result
+
+
+class BookMetadataOut(BaseModel):
+    isbn: str
+    title: str
+    subtitle: str | None = None
+    author: str | None = None
+    translator: str | None = None
+    publisher: str | None = None
+    pub_date: str | None = None
+    pages: str | None = None
+    price: str | None = None
+    description: str | None = None
+    douban_rating: float | None = None
+    douban_url: str | None = None
+    cover_url: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    source: str
+
+
+def _strip_optional(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+class BookCreate(BaseModel):
+    isbn: str
+    title: str
+    subtitle: str | None = None
+    author: str | None = None
+    translator: str | None = None
+    publisher: str | None = None
+    pub_date: str | None = None
+    pages: str | None = None
+    price: str | None = None
+    description: str | None = None
+    douban_rating: float | None = None
+    douban_url: str | None = None
+    cover_url: str | None = None
+    status: ReadingStatus = ReadingStatus.unread
+    shelf: str | None = None
+    note: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    source: str = "manual"
+
+    @field_validator("tags")
+    @classmethod
+    def clean_tags(cls, value: list[str]) -> list[str]:
+        return normalize_tags(value)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("书名不能为空")
+        return stripped
+
+    @field_validator(
+        "subtitle",
+        "author",
+        "translator",
+        "publisher",
+        "pub_date",
+        "pages",
+        "price",
+        "description",
+        "douban_url",
+        "cover_url",
+        "shelf",
+        "note",
+        "source",
+    )
+    @classmethod
+    def clean_optional(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+
+class BookUpdate(BaseModel):
+    title: str | None = None
+    subtitle: str | None = None
+    author: str | None = None
+    translator: str | None = None
+    publisher: str | None = None
+    pub_date: str | None = None
+    pages: str | None = None
+    price: str | None = None
+    description: str | None = None
+    douban_rating: float | None = None
+    douban_url: str | None = None
+    status: ReadingStatus | None = None
+    shelf: str | None = None
+    note: str | None = None
+    tags: list[str] | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def clean_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return normalize_tags(value)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("书名不能为空")
+        return stripped
+
+    @field_validator(
+        "subtitle",
+        "author",
+        "translator",
+        "publisher",
+        "pub_date",
+        "pages",
+        "price",
+        "description",
+        "douban_url",
+        "shelf",
+        "note",
+    )
+    @classmethod
+    def clean_optional(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+
+class BookOut(BaseModel):
+    id: int
+    isbn: str
+    title: str
+    subtitle: str | None = None
+    author: str | None = None
+    translator: str | None = None
+    publisher: str | None = None
+    pub_date: str | None = None
+    pages: str | None = None
+    price: str | None = None
+    description: str | None = None
+    douban_rating: float | None = None
+    douban_url: str | None = None
+    cover_url: str | None = None
+    cover_local_url: str | None = None
+    status: ReadingStatus = ReadingStatus.unread
+    shelf: str | None = None
+    note: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    source: str
+    added_at: int
+    updated_at: int
+
+
+class LookupResponse(BaseModel):
+    status: Literal["already_exists", "fetched", "not_found"]
+    isbn: str
+    book: BookOut | None = None
+    metadata: BookMetadataOut | None = None
+    provider_errors: list[str] = Field(default_factory=list)
+
+
+def row_to_book_out(row: dict) -> BookOut:
+    cover_file = row.get("cover_file")
+    return BookOut(
+        id=row["id"],
+        isbn=row["isbn"],
+        title=row["title"],
+        subtitle=row.get("subtitle"),
+        author=row.get("author"),
+        translator=row.get("translator"),
+        publisher=row.get("publisher"),
+        pub_date=row.get("pub_date"),
+        pages=row.get("pages"),
+        price=row.get("price"),
+        description=row.get("description"),
+        douban_rating=row.get("douban_rating"),
+        douban_url=row.get("douban_url"),
+        cover_url=row.get("cover_url"),
+        cover_local_url=f"/covers/{cover_file}" if cover_file else None,
+        status=ReadingStatus(row.get("status") or "unread"),
+        shelf=row.get("shelf"),
+        note=row.get("note"),
+        tags=list(row.get("tags") or []),
+        source=row.get("source") or "manual",
+        added_at=row["added_at"],
+        updated_at=row["updated_at"],
+    )

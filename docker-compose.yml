@@ -1,0 +1,15 @@
+services:
+  family-library:
+    build: .
+    container_name: family-library
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - DATA_DIR=/app/data
+      # 可选：填写 isbn.work 的 appKey 后自动成为第一优先级数据源
+      # - ISBN_WORK_API_KEY=your_key_here
+      # - DOUBAN_ENABLED=true
+      # - OPENLIBRARY_ENABLED=true
+    restart: unless-stopped

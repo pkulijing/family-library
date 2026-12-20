@@ -6,3 +6,10 @@ Thumbs.db
 
 # 日志
 *.log
+
+# Python / Backend
+server/.venv/
+**/__pycache__/
+.pytest_cache/
+data/
+.env

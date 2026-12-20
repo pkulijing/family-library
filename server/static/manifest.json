@@ -1,0 +1,17 @@
+{
+  "name": "家庭图书馆",
+  "short_name": "家庭书库",
+  "description": "扫 ISBN 管理家庭藏书",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f4ee",
+  "theme_color": "#2f5d50",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
