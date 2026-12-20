@@ -20,6 +20,7 @@ def list_options(request: Request) -> OptionsSummaryOut:
     return OptionsSummaryOut(
         shelves=[row_to_option_out(row) for row in summary["shelves"]],
         owners=[row_to_option_out(row) for row in summary["owners"]],
+        sell_reasons=[row_to_option_out(row) for row in summary["sell_reasons"]],
         defaults=summary["defaults"],
         unassigned_counts=summary["unassigned_counts"],
     )

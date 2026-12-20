@@ -535,12 +535,13 @@ def test_unresolved_and_book_bidirectional_shelf_owner_sync(tmp_path):
 
         # Atomic summary & export snapshots exist and stay self-consistent
         summary = repo.get_options_summary()
-        assert summary["defaults"] == {"shelf": "默认架", "owner": "爸爸"}
+        assert summary["defaults"] == {"shelf": "默认架", "owner": "爸爸", "sell_reason": None}
         snapshot = repo.export_snapshot()
         assert len(snapshot["books"]) == 2
         assert len(snapshot["unresolved"]) == 2
         assert len(snapshot["shelves"]) == 1
         assert len(snapshot["owners"]) == 1
+        assert len(snapshot["sell_reasons"]) == 3
     finally:
         repo.close()
 
@@ -552,7 +553,7 @@ def test_options_crud_single_default_rename_sync_and_delete(tmp_path):
         s2 = repo.create_option("shelf", "客厅B", is_default=False)
         o1 = repo.create_option("owner", "爸爸", is_default=True)
         assert s1["is_default"] is True
-        assert repo.get_defaults() == {"shelf": "书房A", "owner": "爸爸"}
+        assert repo.get_defaults() == {"shelf": "书房A", "owner": "爸爸", "sell_reason": None}
 
         with pytest.raises(DuplicateOptionError):
             repo.create_option("shelf", "书房A")
@@ -561,11 +562,11 @@ def test_options_crud_single_default_rename_sync_and_delete(tmp_path):
         s2_def = repo.update_option(s2["id"], is_default=True)
         assert s2_def["is_default"] is True
         assert repo.get_option_by_id(s1["id"])["is_default"] is False
-        assert repo.get_defaults() == {"shelf": "客厅B", "owner": "爸爸"}
+        assert repo.get_defaults() == {"shelf": "客厅B", "owner": "爸爸", "sell_reason": None}
 
         # Clearing default leaves category with no default
         repo.update_option(s2["id"], is_default=False)
-        assert repo.get_defaults() == {"shelf": None, "owner": "爸爸"}
+        assert repo.get_defaults() == {"shelf": None, "owner": "爸爸", "sell_reason": None}
 
         b1 = repo.create(
             {
@@ -583,7 +584,7 @@ def test_options_crud_single_default_rename_sync_and_delete(tmp_path):
             book_id=None,
         )
         b2 = repo.create({"isbn": "9787544291170", "title": "百年孤独"})
-        assert repo.unassigned_counts() == {"shelf": 1, "owner": 1}
+        assert repo.unassigned_counts() == {"shelf": 1, "owner": 1, "sell_reason": 0}
 
         # Rename syncs books and unresolved_isbns
         renamed = repo.update_option(s1["id"], name="书房一号柜", sync_books=True)
@@ -679,5 +680,270 @@ def test_openlibrary_settings_meta_override_and_clear(tmp_path):
             default_enabled=False,
             default_proxy=None,
         ) == {"enabled": True, "proxy": "http://192.168.1.20:7897"}
+    finally:
+        repo.close()
+
+
+def test_legacy_options_table_migrates_check_constraint_and_seeds_sell_reasons_once(tmp_path):
+    from app.models import DEFAULT_SELL_REASONS
+
+    db_path = tmp_path / "legacy_options_v1.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE books (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            isbn TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'unread',
+            shelf TEXT,
+            owner TEXT,
+            note TEXT,
+            tags TEXT NOT NULL DEFAULT '[]',
+            source TEXT NOT NULL DEFAULT 'manual',
+            added_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE library_options (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL CHECK(category IN ('shelf', 'owner')),
+            name TEXT NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(category, name)
+        );
+        CREATE INDEX idx_library_options_category
+            ON library_options (category, sort_order ASC, id ASC);
+        CREATE UNIQUE INDEX idx_library_options_single_default
+            ON library_options (category) WHERE is_default = 1;
+        CREATE TABLE app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        INSERT INTO library_options (id, category, name, is_default, sort_order, created_at, updated_at)
+            VALUES (10, 'shelf', '客厅主柜', 1, 0, 1000, 1000);
+        INSERT INTO library_options (id, category, name, is_default, sort_order, created_at, updated_at)
+            VALUES (20, 'owner', '爸爸', 1, 0, 1000, 1000);
+        INSERT INTO app_meta (key, value) VALUES ('options_seeded_v1', '1');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    repo = BookRepository(db_path)
+    try:
+        shelves = repo.list_options("shelf")
+        owners = repo.list_options("owner")
+        assert [(o["id"], o["name"], o["is_default"]) for o in shelves] == [(10, "客厅主柜", True)]
+        assert [(o["id"], o["name"], o["is_default"]) for o in owners] == [(20, "爸爸", True)]
+
+        reasons = repo.list_options("sell_reason")
+        assert [o["name"] for o in reasons] == list(DEFAULT_SELL_REASONS)
+        assert all(o["is_default"] is False for o in reasons)
+
+        # Create, set default, rename and delete sell_reason options cleanly after CHECK rebuild
+        extra = repo.create_option("sell_reason", "重复购买", is_default=True)
+        assert repo.get_defaults()["sell_reason"] == "重复购买"
+        renamed = repo.update_option(extra["id"], name="买重了", sync_books=True)
+        assert renamed["name"] == "买重了"
+        assert repo.get_defaults()["sell_reason"] == "买重了"
+
+        first_default = reasons[0]
+        repo.delete_option(first_default["id"])
+    finally:
+        repo.close()
+
+    # Reopening repo must NOT resurrect the deleted seeded sell_reason
+    repo2 = BookRepository(db_path)
+    try:
+        names = [o["name"] for o in repo2.list_options("sell_reason")]
+        assert DEFAULT_SELL_REASONS[0] not in names
+        assert "买重了" in names
+        assert repo2.get_defaults() == {
+            "shelf": "客厅主柜",
+            "owner": "爸爸",
+            "sell_reason": "买重了",
+        }
+    finally:
+        repo2.close()
+
+
+def test_sell_reason_invariants_option_rename_sync_and_batch_update(tmp_path):
+    from app.db import InvalidSellReasonError
+
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        # Cannot create non-read_sell book with sell_reason
+        with pytest.raises(InvalidSellReasonError):
+            repo.create(
+                {
+                    "isbn": "9787111544937",
+                    "title": "不允许原因的未读书",
+                    "status": "unread",
+                    "sell_reason": "读完，不值得收藏",
+                }
+            )
+
+        b1 = repo.create(
+            {
+                "isbn": "9787111544937",
+                "title": "待出售A",
+                "status": "read_sell",
+                "sell_reason": "读完，不值得收藏",
+            }
+        )
+        b2 = repo.create(
+            {
+                "isbn": "9787544291170",
+                "title": "未读书B",
+                "status": "unread",
+            }
+        )
+        b3 = repo.create(
+            {
+                "isbn": "9780131103627",
+                "title": "待出售无原因C",
+                "status": "read_sell",
+            }
+        )
+        assert repo.unassigned_counts()["sell_reason"] == 1
+
+        # Rename sell_reason option syncs books without touching unresolved_isbns
+        reason_opt = next(
+            o for o in repo.list_options("sell_reason") if o["name"] == "读完，不值得收藏"
+        )
+        assert reason_opt["book_count"] == 1
+        repo.update_option(reason_opt["id"], name="看完即出", sync_books=True)
+        assert repo.get_by_id(b1["id"])["sell_reason"] == "看完即出"
+        assert repo.list_sell_reasons()[0] == "看完即出"
+
+        # Switching status away from read_sell automatically clears sell_reason
+        moved = repo.update(b1["id"], {"status": "read_keep"})
+        assert moved["status"] == "read_keep"
+        assert moved["sell_reason"] is None
+
+        # Cannot set non-null sell_reason when status != read_sell
+        with pytest.raises(InvalidSellReasonError):
+            repo.update(b2["id"], {"sell_reason": "太旧了或破损"})
+
+        # Batch setting sell_reason without status rejects mixed selection and rolls back
+        with pytest.raises(InvalidSellReasonError):
+            repo.batch_update_books([b2["id"], b3["id"]], sell_reason="太旧了或破损")
+        assert repo.get_by_id(b3["id"])["sell_reason"] is None
+
+        # Batch setting status=read_sell + sell_reason succeeds across all selected books
+        assert (
+            repo.batch_update_books(
+                [b1["id"], b2["id"], b3["id"]],
+                status="read_sell",
+                sell_reason="未读完，质量差",
+            )
+            == 3
+        )
+        for bid in (b1["id"], b2["id"], b3["id"]):
+            row = repo.get_by_id(bid)
+            assert row["status"] == "read_sell"
+            assert row["sell_reason"] == "未读完，质量差"
+
+        # Batch changing status away from read_sell clears sell_reason automatically
+        assert repo.batch_update_books([b1["id"]], status="unread") == 1
+        assert repo.get_by_id(b1["id"])["sell_reason"] is None
+
+        # Batch clearing sell_reason keeps status=read_sell
+        assert repo.batch_update_books([b2["id"]], sell_reason=None) == 1
+        assert repo.get_by_id(b2["id"])["status"] == "read_sell"
+        assert repo.get_by_id(b2["id"])["sell_reason"] is None
+
+        # Unresolved record linked to b2 is NOT corrupted when batch updating status/sell_reason
+        unres = repo.record_unresolved(
+            isbn="9787544291170",
+            raw_isbn="9787544291170",
+            book_id=b2["id"],
+        )
+        assert repo.batch_update_books([b2["id"]], status="read_sell", sell_reason="太旧了或破损") == 1
+        assert repo.get_unresolved_by_id(unres["id"])["status"] == "pending"
+
+        # Enrich rejects non-null sell_reason when status != read_sell
+        with pytest.raises(InvalidSellReasonError):
+            repo.enrich_book(b1["id"], {"status": "unread", "sell_reason": "太旧了或破损"})
+    finally:
+        repo.close()
+
+
+def test_list_books_douban_rating_and_sell_reason_filters(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        b69 = repo.create(
+            {
+                "isbn": "9780000000001",
+                "title": "六点九分",
+                "douban_rating": 6.9,
+                "status": "read_sell",
+                "sell_reason": "未读完，质量差",
+            }
+        )
+        b70 = repo.create(
+            {
+                "isbn": "9780000000002",
+                "title": "七点零分",
+                "douban_rating": 7.0,
+                "status": "read_sell",
+                "sell_reason": "太旧了或破损",
+            }
+        )
+        b80 = repo.create(
+            {
+                "isbn": "9780000000003",
+                "title": "八点零分",
+                "douban_rating": 8.0,
+                "status": "read_sell",
+                "sell_reason": None,
+            }
+        )
+        b90 = repo.create(
+            {
+                "isbn": "9780000000004",
+                "title": "九点零分",
+                "douban_rating": 9.0,
+                "status": "read_keep",
+            }
+        )
+        bnone = repo.create(
+            {
+                "isbn": "9780000000005",
+                "title": "无评分书",
+                "douban_rating": None,
+                "status": "unread",
+            }
+        )
+
+        assert {b["id"] for b in repo.list_books(rating_min=8.0)} == {b80["id"], b90["id"]}
+        assert {b["id"] for b in repo.list_books(rating_min=7.0, rating_max=8.0)} == {
+            b70["id"],
+            b80["id"],
+        }
+        assert {b["id"] for b in repo.list_books(rating_lt=7.0)} == {b69["id"]}
+        assert {b["id"] for b in repo.list_books(unrated=True)} == {bnone["id"]}
+        assert {b["id"] for b in repo.list_books(unrated=False)} == {
+            b69["id"],
+            b70["id"],
+            b80["id"],
+            b90["id"],
+        }
+        assert {b["id"] for b in repo.list_books(rating_min=0.0, rating_max=7.0)} == {
+            b69["id"],
+            b70["id"],
+        }
+
+        # sell_reason exact filter, __none__, and keyword search
+        assert [b["id"] for b in repo.list_books(sell_reason="未读完，质量差")] == [b69["id"]]
+        assert [b["id"] for b in repo.list_books(sell_reason=UNASSIGNED_FILTER)] == [b80["id"]]
+        assert [b["id"] for b in repo.list_books(q="质量差")] == [b69["id"]]
+        assert {b["id"] for b in repo.list_books(status="read_sell", rating_lt=8.0)} == {
+            b69["id"],
+            b70["id"],
+        }
     finally:
         repo.close()

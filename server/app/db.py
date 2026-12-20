@@ -7,7 +7,12 @@ import time
 from pathlib import Path
 from typing import Any, Protocol
 
-from .models import RESERVED_OPTION_NAMES, UNASSIGNED_FILTER, normalize_tags
+from .models import (
+    DEFAULT_SELL_REASONS,
+    RESERVED_OPTION_NAMES,
+    UNASSIGNED_FILTER,
+    normalize_tags,
+)
 
 
 class _CoverRemover(Protocol):
@@ -15,7 +20,12 @@ class _CoverRemover(Protocol):
 
 
 _UNSET: Any = object()
-_OPTION_CATEGORIES = frozenset({"shelf", "owner"})
+_OPTION_CATEGORIES = frozenset({"shelf", "owner", "sell_reason"})
+_UNRESOLVED_OPTION_CATEGORIES = frozenset({"shelf", "owner"})
+
+
+class InvalidSellReasonError(ValueError):
+    """Raised when a non-empty sell_reason is set on a book not marked read_sell."""
 
 
 class DuplicateIsbnError(Exception):
@@ -50,6 +60,7 @@ _MUTABLE_COLUMNS = frozenset(
         "douban_rating",
         "douban_url",
         "status",
+        "sell_reason",
         "shelf",
         "owner",
         "note",
@@ -74,6 +85,7 @@ _ENRICH_COLUMNS = frozenset(
         "cover_url",
         "source",
         "status",
+        "sell_reason",
         "shelf",
         "owner",
         "tags",
@@ -181,6 +193,7 @@ class BookRepository:
                     cover_url TEXT,
                     cover_file TEXT,
                     status TEXT NOT NULL DEFAULT 'unread',
+                    sell_reason TEXT,
                     shelf TEXT,
                     owner TEXT,
                     note TEXT,
@@ -214,7 +227,7 @@ class BookRepository:
 
                 CREATE TABLE IF NOT EXISTS library_options (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    category TEXT NOT NULL CHECK(category IN ('shelf', 'owner')),
+                    category TEXT NOT NULL CHECK(category IN ('shelf', 'owner', 'sell_reason')),
                     name TEXT NOT NULL,
                     is_default INTEGER NOT NULL DEFAULT 0,
                     sort_order INTEGER NOT NULL DEFAULT 0,
@@ -244,6 +257,8 @@ class BookRepository:
                     )
                 if "owner" not in cols:
                     self._conn.execute("ALTER TABLE books ADD COLUMN owner TEXT")
+                if "sell_reason" not in cols:
+                    self._conn.execute("ALTER TABLE books ADD COLUMN sell_reason TEXT")
 
                 unresolved_cols = {
                     row["name"]
@@ -252,12 +267,61 @@ class BookRepository:
                 if "owner" not in unresolved_cols:
                     self._conn.execute("ALTER TABLE unresolved_isbns ADD COLUMN owner TEXT")
 
+                opts_row = self._conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'library_options'"
+                ).fetchone()
+                opts_ddl = (opts_row["sql"] or "") if opts_row is not None else ""
+                if opts_ddl and "'sell_reason'" not in opts_ddl:
+                    self._conn.execute("DROP TABLE IF EXISTS library_options__new")
+                    self._conn.execute(
+                        """
+                        CREATE TABLE library_options__new (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            category TEXT NOT NULL CHECK(category IN ('shelf', 'owner', 'sell_reason')),
+                            name TEXT NOT NULL,
+                            is_default INTEGER NOT NULL DEFAULT 0,
+                            sort_order INTEGER NOT NULL DEFAULT 0,
+                            created_at INTEGER NOT NULL,
+                            updated_at INTEGER NOT NULL,
+                            UNIQUE(category, name)
+                        )
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        INSERT INTO library_options__new (
+                            id, category, name, is_default, sort_order, created_at, updated_at
+                        )
+                        SELECT id, category, name, is_default, sort_order, created_at, updated_at
+                        FROM library_options
+                        """
+                    )
+                    self._conn.execute("DROP TABLE library_options")
+                    self._conn.execute(
+                        "ALTER TABLE library_options__new RENAME TO library_options"
+                    )
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_library_options_category "
+                        "ON library_options (category, sort_order ASC, id ASC)"
+                    )
+                    self._conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_library_options_single_default "
+                        "ON library_options (category) WHERE is_default = 1"
+                    )
+
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_books_shelf ON books (shelf)"
                 )
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_books_owner ON books (owner)"
                 )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_books_sell_reason ON books (sell_reason)"
+                )
+                if "douban_rating" in cols:
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_books_douban_rating ON books (douban_rating)"
+                    )
 
                 seeded_row = self._conn.execute(
                     "SELECT value FROM app_meta WHERE key = 'options_seeded_v1'"
@@ -291,6 +355,46 @@ class BookRepository:
                             )
                     self._conn.execute(
                         "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('options_seeded_v1', '1')"
+                    )
+
+                sell_seeded_row = self._conn.execute(
+                    "SELECT value FROM app_meta WHERE key = 'sell_reasons_seeded_v1'"
+                ).fetchone()
+                if sell_seeded_row is None:
+                    now = _now_ms()
+                    self._conn.execute(
+                        "UPDATE books SET sell_reason = NULL "
+                        "WHERE sell_reason IS NOT NULL AND TRIM(sell_reason) = ''"
+                    )
+                    self._conn.execute(
+                        "UPDATE books SET sell_reason = TRIM(sell_reason) "
+                        "WHERE sell_reason IS NOT NULL AND TRIM(sell_reason) != '' "
+                        "AND sell_reason != TRIM(sell_reason)"
+                    )
+                    reason_values: list[str] = list(DEFAULT_SELL_REASONS)
+                    seen_reasons: set[str] = set(reason_values)
+                    existing_reason_rows = self._conn.execute(
+                        "SELECT DISTINCT sell_reason AS val FROM books "
+                        "WHERE sell_reason IS NOT NULL AND TRIM(sell_reason) != ''"
+                    ).fetchall()
+                    extra_reasons: list[str] = []
+                    for row in existing_reason_rows:
+                        val = row["val"]
+                        if val and val not in RESERVED_OPTION_NAMES and val not in seen_reasons:
+                            seen_reasons.add(val)
+                            extra_reasons.append(val)
+                    reason_values.extend(sorted(extra_reasons))
+                    for idx, name in enumerate(reason_values):
+                        self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO library_options (
+                                category, name, is_default, sort_order, created_at, updated_at
+                            ) VALUES ('sell_reason', ?, 0, ?, ?, ?)
+                            """,
+                            (name, idx, now, now),
+                        )
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('sell_reasons_seeded_v1', '1')"
                     )
                 self._conn.commit()
             except BaseException:
@@ -369,9 +473,14 @@ class BookRepository:
         self,
         q: str | None = None,
         status: str | None = None,
+        sell_reason: str | None = None,
         shelf: str | None = None,
         owner: str | None = None,
         tag: str | None = None,
+        rating_min: float | None = None,
+        rating_max: float | None = None,
+        rating_lt: float | None = None,
+        unrated: bool | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -380,13 +489,23 @@ class BookRepository:
             like = f"%{q.strip()}%"
             clauses.append(
                 "(title LIKE ? OR author LIKE ? OR publisher LIKE ? OR isbn LIKE ? "
-                "OR shelf LIKE ? OR owner LIKE ? OR note LIKE ? OR tags LIKE ?)"
+                "OR shelf LIKE ? OR owner LIKE ? OR sell_reason LIKE ? OR note LIKE ? OR tags LIKE ?)"
             )
-            params.extend([like, like, like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like, like, like])
 
         if status and status.strip():
             clauses.append("status = ?")
             params.append(status.strip())
+
+        if sell_reason and sell_reason.strip():
+            cleaned_reason = sell_reason.strip()
+            if cleaned_reason == UNASSIGNED_FILTER:
+                clauses.append(
+                    "status = 'read_sell' AND (sell_reason IS NULL OR TRIM(sell_reason) = '')"
+                )
+            else:
+                clauses.append("status = 'read_sell' AND sell_reason = ?")
+                params.append(cleaned_reason)
 
         if shelf and shelf.strip():
             cleaned_shelf = shelf.strip()
@@ -409,6 +528,23 @@ class BookRepository:
                 "EXISTS (SELECT 1 FROM json_each(books.tags) WHERE json_each.value = ?)"
             )
             params.append(tag.strip())
+
+        if unrated is True:
+            clauses.append("douban_rating IS NULL")
+        elif unrated is False:
+            clauses.append("douban_rating IS NOT NULL")
+
+        if rating_min is not None:
+            clauses.append("douban_rating >= ?")
+            params.append(float(rating_min))
+
+        if rating_max is not None:
+            clauses.append("douban_rating <= ?")
+            params.append(float(rating_max))
+
+        if rating_lt is not None:
+            clauses.append("douban_rating < ?")
+            params.append(float(rating_lt))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM books {where_sql} ORDER BY added_at DESC, id DESC"
@@ -450,6 +586,7 @@ class BookRepository:
             "cover_url": data.get("cover_url"),
             "cover_file": data.get("cover_file"),
             "status": data.get("status") or "unread",
+            "sell_reason": data.get("sell_reason"),
             "shelf": data.get("shelf"),
             "owner": data.get("owner"),
             "note": data.get("note"),
@@ -458,6 +595,10 @@ class BookRepository:
             "added_at": data.get("added_at") or now,
             "updated_at": data.get("updated_at") or now,
         }
+        if record["status"] != "read_sell":
+            if record["sell_reason"] is not None:
+                raise InvalidSellReasonError("仅「待出售」状态的书籍可设置待出售原因")
+            record["sell_reason"] = None
         columns = list(record.keys())
         placeholders = ", ".join("?" for _ in columns)
         col_sql = ", ".join(columns)
@@ -502,6 +643,13 @@ class BookRepository:
             ).fetchone()
             if existing is None:
                 return None
+
+            effective_status = updates.get("status", existing["status"])
+            if effective_status != "read_sell":
+                if updates.get("sell_reason") is not None:
+                    raise InvalidSellReasonError("仅「待出售」状态的书籍可设置待出售原因")
+                if existing["sell_reason"] is not None or "sell_reason" in updates:
+                    updates["sell_reason"] = None
 
             if updates:
                 now = _now_ms()
@@ -557,8 +705,8 @@ class BookRepository:
             elif key == "source":
                 cleaned_source = (str(value).strip() if value is not None else "") or "manual"
                 updates["source"] = cleaned_source
-            elif key in {"shelf", "owner"}:
-                # Explicitly provided shelf/owner (including None when user clears it) updates the column.
+            elif key in {"shelf", "owner", "sell_reason"}:
+                # Explicitly provided shelf/owner/sell_reason (including None when user clears it) updates the column.
                 updates[key] = value
             elif value is not None:
                 updates[key] = value
@@ -582,6 +730,12 @@ class BookRepository:
 
             existing_dict = _row_to_dict(existing)
             updates = self._build_enrich_updates(existing_dict, metadata, cover_file=cover_file)
+            effective_status = updates.get("status", existing_dict.get("status") or "unread")
+            if effective_status != "read_sell":
+                if updates.get("sell_reason") is not None:
+                    raise InvalidSellReasonError("仅「待出售」状态的书籍可设置待出售原因")
+                if existing_dict.get("sell_reason") is not None or "sell_reason" in updates:
+                    updates["sell_reason"] = None
 
             if updates:
                 now = _now_ms()
@@ -680,39 +834,77 @@ class BookRepository:
         self,
         book_ids: list[int],
         *,
+        status: Any = _UNSET,
+        sell_reason: Any = _UNSET,
         shelf: Any = _UNSET,
         owner: Any = _UNSET,
     ) -> int:
         unique_ids = list(dict.fromkeys(int(bid) for bid in book_ids))
-        updates: dict[str, Any] = {}
+        book_updates: dict[str, Any] = {}
+        unres_updates: dict[str, Any] = {}
         if shelf is not _UNSET:
-            updates["shelf"] = shelf
+            book_updates["shelf"] = shelf
+            unres_updates["shelf"] = shelf
         if owner is not _UNSET:
-            updates["owner"] = owner
-        if not unique_ids or not updates:
+            book_updates["owner"] = owner
+            unres_updates["owner"] = owner
+        if status is not _UNSET:
+            if status is None:
+                raise ValueError("阅读状态不能为空")
+            book_updates["status"] = status
+            if status != "read_sell":
+                if sell_reason is not _UNSET and sell_reason is not None:
+                    raise InvalidSellReasonError("仅「待出售」状态的书籍可设置待出售原因")
+                book_updates["sell_reason"] = None
+            elif sell_reason is not _UNSET:
+                book_updates["sell_reason"] = sell_reason
+        elif sell_reason is not _UNSET:
+            book_updates["sell_reason"] = sell_reason
+        if not unique_ids or not book_updates:
             return 0
 
         now = _now_ms()
-        updates["updated_at"] = now
-        set_sql = ", ".join(f"{col} = ?" for col in updates)
-        update_values = list(updates.values())
+        book_updates["updated_at"] = now
+        book_set_sql = ", ".join(f"{col} = ?" for col in book_updates)
+        book_update_values = list(book_updates.values())
+        if unres_updates:
+            unres_updates["updated_at"] = now
+            unres_set_sql = ", ".join(f"{col} = ?" for col in unres_updates)
+            unres_update_values = list(unres_updates.values())
+        else:
+            unres_set_sql = ""
+            unres_update_values = []
         chunk_size = 400
         updated_count = 0
 
         with self._lock:
             try:
+                if status is _UNSET and sell_reason is not _UNSET and sell_reason is not None:
+                    for start in range(0, len(unique_ids), chunk_size):
+                        chunk = unique_ids[start : start + chunk_size]
+                        placeholders = ", ".join("?" for _ in chunk)
+                        bad_row = self._conn.execute(
+                            f"SELECT 1 FROM books WHERE id IN ({placeholders}) AND status != 'read_sell' LIMIT 1",
+                            chunk,
+                        ).fetchone()
+                        if bad_row is not None:
+                            raise InvalidSellReasonError(
+                                "部分选中书籍不是「待出售」状态，请同时将阅读状态设为「待出售」或仅勾选「待出售」书籍"
+                            )
+
                 for start in range(0, len(unique_ids), chunk_size):
                     chunk = unique_ids[start : start + chunk_size]
                     placeholders = ", ".join("?" for _ in chunk)
                     cur = self._conn.execute(
-                        f"UPDATE books SET {set_sql} WHERE id IN ({placeholders})",
-                        update_values + chunk,
+                        f"UPDATE books SET {book_set_sql} WHERE id IN ({placeholders})",
+                        book_update_values + chunk,
                     )
                     updated_count += cur.rowcount
-                    self._conn.execute(
-                        f"UPDATE unresolved_isbns SET {set_sql} WHERE book_id IN ({placeholders})",
-                        update_values + chunk,
-                    )
+                    if unres_updates:
+                        self._conn.execute(
+                            f"UPDATE unresolved_isbns SET {unres_set_sql} WHERE book_id IN ({placeholders})",
+                            unres_update_values + chunk,
+                        )
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
@@ -731,9 +923,10 @@ class BookRepository:
                 """,
                 (category,),
             ).fetchall()
+            status_clause = "status = 'read_sell' AND " if category == "sell_reason" else ""
             in_books = self._conn.execute(
                 f"SELECT DISTINCT {category} AS val FROM books "
-                f"WHERE {category} IS NOT NULL AND TRIM({category}) != '' "
+                f"WHERE {status_clause}{category} IS NOT NULL AND TRIM({category}) != '' "
                 f"ORDER BY {category} ASC"
             ).fetchall()
         result: list[str] = []
@@ -756,12 +949,16 @@ class BookRepository:
     def list_owners(self) -> list[str]:
         return self._list_distinct_values("owner")
 
+    def list_sell_reasons(self) -> list[str]:
+        return self._list_distinct_values("sell_reason")
+
     def _option_book_counts_locked(self, category: str) -> dict[str, int]:
         if category not in _OPTION_CATEGORIES:
             raise ValueError(f"Unsupported option category: {category}")
+        status_clause = "status = 'read_sell' AND " if category == "sell_reason" else ""
         rows = self._conn.execute(
             f"SELECT {category} AS val, COUNT(*) AS cnt FROM books "
-            f"WHERE {category} IS NOT NULL AND TRIM({category}) != '' "
+            f"WHERE {status_clause}{category} IS NOT NULL AND TRIM({category}) != '' "
             f"GROUP BY {category}"
         ).fetchall()
         return {row["val"]: int(row["cnt"]) for row in rows}
@@ -805,6 +1002,7 @@ class BookRepository:
             counts_map = {
                 "shelf": self._option_book_counts_locked("shelf"),
                 "owner": self._option_book_counts_locked("owner"),
+                "sell_reason": self._option_book_counts_locked("sell_reason"),
             }
         return [self._option_row_to_dict(row, counts_map[row["category"]]) for row in rows]
 
@@ -821,7 +1019,11 @@ class BookRepository:
         rows = self._conn.execute(
             "SELECT category, name FROM library_options WHERE is_default = 1"
         ).fetchall()
-        defaults: dict[str, str | None] = {"shelf": None, "owner": None}
+        defaults: dict[str, str | None] = {
+            "shelf": None,
+            "owner": None,
+            "sell_reason": None,
+        }
         for row in rows:
             defaults[row["category"]] = row["name"]
         return defaults
@@ -833,9 +1035,14 @@ class BookRepository:
         owner_row = self._conn.execute(
             "SELECT COUNT(*) AS cnt FROM books WHERE owner IS NULL OR TRIM(owner) = ''"
         ).fetchone()
+        sell_reason_row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM books "
+            "WHERE status = 'read_sell' AND (sell_reason IS NULL OR TRIM(sell_reason) = '')"
+        ).fetchone()
         return {
             "shelf": int(shelf_row["cnt"]),
             "owner": int(owner_row["cnt"]),
+            "sell_reason": int(sell_reason_row["cnt"]),
         }
 
     def list_options(self, category: str | None = None) -> list[dict[str, Any]]:
@@ -847,6 +1054,7 @@ class BookRepository:
             return {
                 "shelves": self._list_options_locked("shelf"),
                 "owners": self._list_options_locked("owner"),
+                "sell_reasons": self._list_options_locked("sell_reason"),
                 "defaults": self._get_defaults_locked(),
                 "unassigned_counts": self._unassigned_counts_locked(),
             }
@@ -861,11 +1069,13 @@ class BookRepository:
             ).fetchall()
             shelves = self._list_options_locked("shelf")
             owners = self._list_options_locked("owner")
+            sell_reasons = self._list_options_locked("sell_reason")
         return {
             "books": [_row_to_dict(row) for row in book_rows],
             "unresolved": [_unresolved_row_to_dict(row) for row in unresolved_rows],
             "shelves": shelves,
             "owners": owners,
+            "sell_reasons": sell_reasons,
         }
 
     def get_option_by_id(self, option_id: int) -> dict[str, Any] | None:
@@ -989,10 +1199,11 @@ class BookRepository:
                         f"UPDATE books SET {category} = ?, updated_at = ? WHERE {category} = ?",
                         (rename_target, now, old_name),
                     )
-                    self._conn.execute(
-                        f"UPDATE unresolved_isbns SET {category} = ?, updated_at = ? WHERE {category} = ?",
-                        (rename_target, now, old_name),
-                    )
+                    if category in _UNRESOLVED_OPTION_CATEGORIES:
+                        self._conn.execute(
+                            f"UPDATE unresolved_isbns SET {category} = ?, updated_at = ? WHERE {category} = ?",
+                            (rename_target, now, old_name),
+                        )
 
                 if has_changes:
                     self._conn.commit()
@@ -1362,6 +1573,12 @@ class BookRepository:
                     book_id = existing_book["id"]
                     existing_dict = _row_to_dict(existing_book)
                     updates = self._build_enrich_updates(existing_dict, data)
+                    effective_status = updates.get("status", existing_dict.get("status") or "unread")
+                    if effective_status != "read_sell":
+                        if updates.get("sell_reason") is not None:
+                            raise InvalidSellReasonError("仅「待出售」状态的书籍可设置待出售原因")
+                        if existing_dict.get("sell_reason") is not None or "sell_reason" in updates:
+                            updates["sell_reason"] = None
                     if updates:
                         updates["updated_at"] = now
                         set_sql = ", ".join(f"{col} = ?" for col in updates)
@@ -1377,6 +1594,11 @@ class BookRepository:
                     raw_source = data.get("source")
                     cleaned_source = (str(raw_source).strip() if raw_source is not None else "") or "manual"
                     status_val = data.get("status") or default_status
+                    sell_reason_val = data.get("sell_reason")
+                    if status_val != "read_sell":
+                        if sell_reason_val is not None:
+                            raise InvalidSellReasonError("仅「待出售」状态的书籍可设置待出售原因")
+                        sell_reason_val = None
                     shelf_val = data["shelf"] if "shelf" in data else item["shelf"]
                     owner_val = data["owner"] if "owner" in data else item["owner"]
                     tags_json = _dump_tags(data.get("tags"))
@@ -1385,9 +1607,9 @@ class BookRepository:
                         INSERT INTO books (
                             isbn, title, subtitle, author, translator, publisher,
                             pub_date, pages, price, description, douban_rating,
-                            douban_url, cover_url, cover_file, status, shelf, owner,
+                            douban_url, cover_url, cover_file, status, sell_reason, shelf, owner,
                             note, tags, source, added_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             isbn,
@@ -1404,6 +1626,7 @@ class BookRepository:
                             data.get("douban_url"),
                             data.get("cover_url"),
                             status_val,
+                            sell_reason_val,
                             shelf_val,
                             owner_val,
                             item["note"],

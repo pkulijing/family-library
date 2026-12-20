@@ -102,7 +102,7 @@
         </div>
 
         <div class="search-filter-row">
-          <input id="search-input" type="search" placeholder="搜索书名、作者、出版社、ISBN、标签、书架或主人...">
+          <input id="search-input" type="search" placeholder="搜索书名、作者、出版社、ISBN、标签、书架、主人或原因...">
           <select id="shelf-filter" aria-label="按书架筛选">
             <option value="">全部书架</option>
           </select>
@@ -112,6 +112,27 @@
           <select id="tag-filter" aria-label="按标签筛选">
             <option value="">全部标签</option>
           </select>
+          <select id="rating-filter" aria-label="按豆瓣评分筛选">
+            <option value="">全部评分</option>
+            <option value="gte:9">豆瓣 9.0+</option>
+            <option value="gte:8.5">豆瓣 8.5+</option>
+            <option value="gte:8">豆瓣 8.0+</option>
+            <option value="gte:7">豆瓣 7.0+</option>
+            <option value="lt:8">豆瓣 8.0 以下</option>
+            <option value="lt:7">豆瓣 7.0 以下</option>
+            <option value="lt:6">豆瓣 6.0 以下</option>
+            <option value="unrated">暂无评分</option>
+            <option value="custom">自定义评分区间…</option>
+          </select>
+        </div>
+
+        <div id="rating-custom-row" class="rating-custom-row is-hidden" aria-label="自定义豆瓣评分区间">
+          <label for="rating-min-input" class="sr-only">最低豆瓣评分</label>
+          <input id="rating-min-input" type="number" min="0" max="10" step="0.1" inputmode="decimal" placeholder="最低分 (0-10)">
+          <span class="rating-custom-sep">至</span>
+          <label for="rating-max-input" class="sr-only">最高豆瓣评分</label>
+          <input id="rating-max-input" type="number" min="0" max="10" step="0.1" inputmode="decimal" placeholder="最高分 (0-10)">
+          <button type="button" id="btn-rating-custom-clear" class="btn btn-ghost btn-sm">清空区间</button>
         </div>
 
         <div id="status-chips" class="chip-row" role="group" aria-label="阅读状态筛选">
@@ -119,9 +140,11 @@
           <button type="button" class="chip" data-status="unread">买未读</button>
           <button type="button" class="chip" data-status="reading">在读</button>
           <button type="button" class="chip" data-status="read_keep">读过收藏</button>
-          <button type="button" class="chip" data-status="read_sell">读过待出</button>
+          <button type="button" class="chip" data-status="read_sell">待出售</button>
           <button type="button" class="chip" data-status="collect">收藏不读</button>
         </div>
+
+        <div id="sell-reason-filter-row" class="chip-row sell-reason-chip-row is-hidden" role="group" aria-label="待出售原因筛选"></div>
       </div>
 
       <div id="batch-bar" class="batch-bar is-hidden" aria-label="批量修改工具栏">
@@ -138,6 +161,23 @@
           </div>
         </div>
         <div class="batch-bar-controls">
+          <label class="batch-field">
+            <span>状态</span>
+            <select id="batch-status-select" aria-label="批量设置阅读状态">
+              <option value="__keep__">保持不变</option>
+              <option value="unread">买未读</option>
+              <option value="reading">在读</option>
+              <option value="read_keep">读过收藏</option>
+              <option value="read_sell">待出售</option>
+              <option value="collect">收藏不读</option>
+            </select>
+          </label>
+          <label class="batch-field is-hidden" id="batch-sell-reason-field">
+            <span>出售原因</span>
+            <select id="batch-sell-reason-select" aria-label="批量设置待出售原因">
+              <option value="__keep__">保持不变</option>
+            </select>
+          </label>
           <label class="batch-field">
             <span>书架</span>
             <select id="batch-shelf-select" aria-label="批量设置书架">
@@ -201,7 +241,7 @@
         <div class="shelf-header-row">
           <div>
             <h1>设置与管理</h1>
-            <p class="subtitle">管理书架、主人默认值及外部数据源与代理配置</p>
+            <p class="subtitle">管理书架、主人、待出售原因默认值及外部数据源与代理配置</p>
           </div>
         </div>
         <div id="settings-unassigned-bar" class="unassigned-banner is-hidden"></div>
@@ -269,6 +309,22 @@
           </form>
           <div id="settings-owner-list" class="option-list"></div>
         </div>
+
+        <div class="settings-card settings-card-wide">
+          <div class="settings-card-head">
+            <div>
+              <h2>待出售原因选项</h2>
+              <p class="subtitle">自定义标记为「待出售」时的原因分类（可设默认项）</p>
+            </div>
+            <span id="settings-sell-reason-default-badge" class="badge badge-muted">未设默认</span>
+          </div>
+          <form id="add-sell-reason-form" class="option-add-form" novalidate>
+            <label for="new-sell-reason-input" class="sr-only">新增待出售原因选项</label>
+            <input id="new-sell-reason-input" type="text" maxlength="60" placeholder="例如：重复购买、版本升级">
+            <button type="submit" class="btn btn-primary">添加</button>
+          </form>
+          <div id="settings-sell-reason-list" class="option-list option-list-wide"></div>
+        </div>
       </div>
     </section>
   </main>
@@ -323,7 +379,7 @@
             <option value="unread">买未读</option>
             <option value="reading">在读</option>
             <option value="read_keep">读过收藏</option>
-            <option value="read_sell">读过待出</option>
+            <option value="read_sell">待出售</option>
             <option value="collect">收藏不读</option>
           </select>
         </label>
@@ -336,6 +392,12 @@
         <label class="field">
           <span>主人 / 购买人</span>
           <select id="confirm-owner">
+            <option value="">未设置</option>
+          </select>
+        </label>
+        <label class="field field-full is-hidden" id="confirm-sell-reason-field">
+          <span>待出售原因</span>
+          <select id="confirm-sell-reason">
             <option value="">未设置</option>
           </select>
         </label>
@@ -393,7 +455,7 @@
                 <option value="unread">买未读</option>
                 <option value="reading">在读</option>
                 <option value="read_keep">读过收藏</option>
-                <option value="read_sell">读过待出</option>
+                <option value="read_sell">待出售</option>
                 <option value="collect">收藏不读</option>
               </select>
             </label>
@@ -410,6 +472,12 @@
               </select>
             </label>
           </div>
+          <label class="field field-full is-hidden" id="entry-sell-reason-field">
+            <span>待出售原因</span>
+            <select id="entry-sell-reason">
+              <option value="">未设置</option>
+            </select>
+          </label>
           <label class="field field-full">
             <span>标签（逗号分隔）</span>
             <input id="entry-tags" type="text" placeholder="例如：文学, 小说, 经典">

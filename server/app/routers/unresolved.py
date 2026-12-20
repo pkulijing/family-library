@@ -7,7 +7,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from ..db import _UNSET
+from ..db import _UNSET, InvalidSellReasonError
 from ..isbn import InvalidIsbnError, canonicalize_isbn, isbn13_to_isbn10
 from ..models import (
     BookMetadataOut,
@@ -237,11 +237,14 @@ async def enrich_unresolved(
     if "status" in data and data["status"] is not None:
         data["status"] = payload.status.value
 
-    result = repo.enrich_unresolved_and_book(
-        item_id,
-        data,
-        default_status=payload.status.value,
-    )
+    try:
+        result = repo.enrich_unresolved_and_book(
+            item_id,
+            data,
+            default_status=payload.status.value,
+        )
+    except InvalidSellReasonError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=404, detail="未找到该待补全记录")
     item_row, book_row = result

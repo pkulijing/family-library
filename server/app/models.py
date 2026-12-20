@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .config import validate_proxy_url
 
@@ -17,7 +17,12 @@ class ReadingStatus(str, Enum):
 
 
 UnresolvedStatus = Literal["pending", "resolved"]
-OptionCategory = Literal["shelf", "owner"]
+OptionCategory = Literal["shelf", "owner", "sell_reason"]
+DEFAULT_SELL_REASONS: tuple[str, ...] = (
+    "读完，不值得收藏",
+    "未读完，质量差",
+    "太旧了或破损",
+)
 UNASSIGNED_FILTER = "__none__"
 RESERVED_OPTION_NAMES = frozenset({UNASSIGNED_FILTER, "__keep__", "__clear__"})
 _MAX_OPTION_NAME_LEN = 60
@@ -94,6 +99,7 @@ class BookCreate(BaseModel):
     douban_url: str | None = None
     cover_url: str | None = None
     status: ReadingStatus = ReadingStatus.unread
+    sell_reason: str | None = None
     shelf: str | None = None
     owner: str | None = None
     note: str | None = None
@@ -113,10 +119,16 @@ class BookCreate(BaseModel):
             raise ValueError("书名不能为空")
         return stripped
 
-    @field_validator("shelf", "owner")
+    @field_validator("shelf", "owner", "sell_reason")
     @classmethod
     def clean_book_options(cls, value: str | None) -> str | None:
         return _clean_book_option(value)
+
+    @model_validator(mode="after")
+    def validate_sell_reason(self) -> BookCreate:
+        if self.status != ReadingStatus.read_sell and self.sell_reason is not None:
+            raise ValueError("仅「待出售」状态的书籍可设置待出售原因")
+        return self
 
     @field_validator(
         "subtitle",
@@ -150,6 +162,7 @@ class BookUpdate(BaseModel):
     douban_rating: float | None = None
     douban_url: str | None = None
     status: ReadingStatus | None = None
+    sell_reason: str | None = None
     shelf: str | None = None
     owner: str | None = None
     note: str | None = None
@@ -172,10 +185,20 @@ class BookUpdate(BaseModel):
             raise ValueError("书名不能为空")
         return stripped
 
-    @field_validator("shelf", "owner")
+    @field_validator("shelf", "owner", "sell_reason")
     @classmethod
     def clean_book_options(cls, value: str | None) -> str | None:
         return _clean_book_option(value)
+
+    @model_validator(mode="after")
+    def validate_sell_reason(self) -> BookUpdate:
+        if (
+            self.status is not None
+            and self.status != ReadingStatus.read_sell
+            and self.sell_reason is not None
+        ):
+            raise ValueError("仅「待出售」状态的书籍可设置待出售原因")
+        return self
 
     @field_validator(
         "subtitle",
@@ -196,6 +219,8 @@ class BookUpdate(BaseModel):
 
 class BookBatchUpdate(BaseModel):
     book_ids: list[int] = Field(min_length=1)
+    status: ReadingStatus | None = None
+    sell_reason: str | None = None
     shelf: str | None = None
     owner: str | None = None
 
@@ -214,7 +239,7 @@ class BookBatchUpdate(BaseModel):
             raise ValueError("请选择至少一本书")
         return deduped
 
-    @field_validator("shelf", "owner")
+    @field_validator("shelf", "owner", "sell_reason")
     @classmethod
     def clean_book_options(cls, value: str | None) -> str | None:
         return _clean_book_option(value)
@@ -262,6 +287,7 @@ class OptionOut(BaseModel):
 class OptionsSummaryOut(BaseModel):
     shelves: list[OptionOut] = Field(default_factory=list)
     owners: list[OptionOut] = Field(default_factory=list)
+    sell_reasons: list[OptionOut] = Field(default_factory=list)
     defaults: dict[str, str | None] = Field(default_factory=dict)
     unassigned_counts: dict[str, int] = Field(default_factory=dict)
 
@@ -283,6 +309,7 @@ class BookOut(BaseModel):
     cover_url: str | None = None
     cover_local_url: str | None = None
     status: ReadingStatus = ReadingStatus.unread
+    sell_reason: str | None = None
     shelf: str | None = None
     owner: str | None = None
     note: str | None = None
@@ -407,6 +434,7 @@ class UnresolvedEnrichRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     source: str = "manual"
     status: ReadingStatus = ReadingStatus.unread
+    sell_reason: str | None = None
     shelf: str | None = None
     owner: str | None = None
 
@@ -431,7 +459,7 @@ class UnresolvedEnrichRequest(BaseModel):
         stripped = str(value).strip()
         return stripped or "manual"
 
-    @field_validator("shelf", "owner")
+    @field_validator("shelf", "owner", "sell_reason")
     @classmethod
     def clean_book_options(cls, value: str | None) -> str | None:
         return _clean_book_option(value)
@@ -557,6 +585,7 @@ def row_to_book_out(row: dict) -> BookOut:
         cover_url=row.get("cover_url"),
         cover_local_url=f"/covers/{cover_file}" if cover_file else None,
         status=ReadingStatus(row.get("status") or "unread"),
+        sell_reason=row.get("sell_reason"),
         shelf=row.get("shelf"),
         owner=row.get("owner"),
         note=row.get("note"),

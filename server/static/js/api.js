@@ -38,13 +38,37 @@ export async function lookupIsbn(isbn) {
   return parseJsonOrThrow(resp);
 }
 
-export async function listBooks({ q = "", status = "", shelf = "", owner = "", tag = "" } = {}) {
+export async function listBooks({
+  q = "",
+  status = "",
+  sell_reason = "",
+  shelf = "",
+  owner = "",
+  tag = "",
+  rating_min = null,
+  rating_max = null,
+  rating_lt = null,
+  unrated = null,
+} = {}) {
   const params = new URLSearchParams();
   if (q.trim()) params.set("q", q.trim());
   if (status) params.set("status", status);
+  if (sell_reason) params.set("sell_reason", sell_reason);
   if (shelf) params.set("shelf", shelf);
   if (owner) params.set("owner", owner);
   if (tag) params.set("tag", tag);
+  if (rating_min !== null && rating_min !== undefined && rating_min !== "") {
+    params.set("rating_min", String(rating_min));
+  }
+  if (rating_max !== null && rating_max !== undefined && rating_max !== "") {
+    params.set("rating_max", String(rating_max));
+  }
+  if (rating_lt !== null && rating_lt !== undefined && rating_lt !== "") {
+    params.set("rating_lt", String(rating_lt));
+  }
+  if (unrated !== null && unrated !== undefined && unrated !== "") {
+    params.set("unrated", String(unrated));
+  }
   const query = params.toString();
   const resp = await fetch(`/api/books${query ? `?${query}` : ""}`);
   return parseJsonOrThrow(resp);

@@ -31,7 +31,7 @@ const STATUS_LABELS = {
   unread: "买未读",
   reading: "在读",
   read_keep: "读过收藏",
-  read_sell: "读过待出",
+  read_sell: "待出售",
   collect: "收藏不读",
 };
 
@@ -51,18 +51,26 @@ const state = {
   books: [],
   shelves: [],
   owners: [],
+  sellReasons: [],
   tags: [],
   managedOptions: {
     shelves: [],
     owners: [],
-    defaults: { shelf: null, owner: null },
-    unassigned_counts: { shelf: 0, owner: 0 },
+    sell_reasons: [],
+    defaults: { shelf: null, owner: null, sell_reason: null },
+    unassigned_counts: { shelf: 0, owner: 0, sell_reason: 0 },
   },
   filterQ: "",
   filterStatus: "",
+  filterSellReason: "",
   filterShelf: "",
   filterOwner: "",
   filterTag: "",
+  filterRatingPreset: "",
+  filterRatingMin: "",
+  filterRatingMax: "",
+  lastValidRatingParams: {},
+  ratingTimer: null,
   batchMode: false,
   selectedBookIds: new Set(),
   lastClickedBookIndex: null,
@@ -115,8 +123,14 @@ const els = {
   shelfFilter: document.getElementById("shelf-filter"),
   ownerFilter: document.getElementById("owner-filter"),
   tagFilter: document.getElementById("tag-filter"),
+  ratingFilter: document.getElementById("rating-filter"),
+  ratingCustomRow: document.getElementById("rating-custom-row"),
+  ratingMinInput: document.getElementById("rating-min-input"),
+  ratingMaxInput: document.getElementById("rating-max-input"),
+  btnRatingCustomClear: document.getElementById("btn-rating-custom-clear"),
   searchInput: document.getElementById("search-input"),
   statusChips: document.querySelectorAll("#status-chips .chip"),
+  sellReasonFilterRow: document.getElementById("sell-reason-filter-row"),
   btnToggleBatch: document.getElementById("btn-toggle-batch"),
   batchBar: document.getElementById("batch-bar"),
   batchCountLabel: document.getElementById("batch-count-label"),
@@ -125,6 +139,9 @@ const els = {
   btnBatchInvert: document.getElementById("btn-batch-invert"),
   btnBatchClear: document.getElementById("btn-batch-clear"),
   btnBatchExit: document.getElementById("btn-batch-exit"),
+  batchStatusSelect: document.getElementById("batch-status-select"),
+  batchSellReasonField: document.getElementById("batch-sell-reason-field"),
+  batchSellReasonSelect: document.getElementById("batch-sell-reason-select"),
   batchShelfSelect: document.getElementById("batch-shelf-select"),
   batchOwnerSelect: document.getElementById("batch-owner-select"),
   btnBatchApply: document.getElementById("btn-batch-apply"),
@@ -144,12 +161,16 @@ const els = {
   btnOlClearProxy: document.getElementById("btn-ol-clear-proxy"),
   settingsShelfDefaultBadge: document.getElementById("settings-shelf-default-badge"),
   settingsOwnerDefaultBadge: document.getElementById("settings-owner-default-badge"),
+  settingsSellReasonDefaultBadge: document.getElementById("settings-sell-reason-default-badge"),
   addShelfForm: document.getElementById("add-shelf-form"),
   newShelfInput: document.getElementById("new-shelf-input"),
   settingsShelfList: document.getElementById("settings-shelf-list"),
   addOwnerForm: document.getElementById("add-owner-form"),
   newOwnerInput: document.getElementById("new-owner-input"),
   settingsOwnerList: document.getElementById("settings-owner-list"),
+  addSellReasonForm: document.getElementById("add-sell-reason-form"),
+  newSellReasonInput: document.getElementById("new-sell-reason-input"),
+  settingsSellReasonList: document.getElementById("settings-sell-reason-list"),
 
   pendingTotal: document.getElementById("pending-total"),
   btnCopyPendingIsbns: document.getElementById("btn-copy-pending-isbns"),
@@ -180,6 +201,8 @@ const els = {
   confirmTitle: document.getElementById("confirm-title"),
   confirmBody: document.getElementById("confirm-body"),
   confirmStatus: document.getElementById("confirm-status"),
+  confirmSellReasonField: document.getElementById("confirm-sell-reason-field"),
+  confirmSellReason: document.getElementById("confirm-sell-reason"),
   confirmShelf: document.getElementById("confirm-shelf"),
   confirmOwner: document.getElementById("confirm-owner"),
   confirmTags: document.getElementById("confirm-tags"),
@@ -196,6 +219,8 @@ const els = {
   entryPublisher: document.getElementById("entry-publisher"),
   entryPubDate: document.getElementById("entry-pub-date"),
   entryStatus: document.getElementById("entry-status"),
+  entrySellReasonField: document.getElementById("entry-sell-reason-field"),
+  entrySellReason: document.getElementById("entry-sell-reason"),
   entryShelf: document.getElementById("entry-shelf"),
   entryOwner: document.getElementById("entry-owner"),
   entryTags: document.getElementById("entry-tags"),
@@ -377,6 +402,8 @@ function closeModal(modalEl) {
     state.pendingEnrichItem = null;
     state.pendingEnrichBook = null;
     els.confirmStatus.value = "unread";
+    els.confirmSellReason.value = "";
+    els.confirmSellReasonField.classList.add("is-hidden");
   } else if (modalEl === els.entryModal) {
     state.editingBook = null;
     state.entryExtraFields = null;
@@ -418,9 +445,9 @@ const scanner = new IsbnScanner({
 });
 
 function getOptionItems(category) {
-  return category === "shelf"
-    ? (state.managedOptions.shelves || [])
-    : (state.managedOptions.owners || []);
+  if (category === "shelf") return state.managedOptions.shelves || [];
+  if (category === "owner") return state.managedOptions.owners || [];
+  return state.managedOptions.sell_reasons || [];
 }
 
 function getDefaultShelf() {
@@ -429,6 +456,40 @@ function getDefaultShelf() {
 
 function getDefaultOwner() {
   return state.managedOptions.defaults?.owner || "";
+}
+
+function getDefaultSellReason() {
+  return state.managedOptions.defaults?.sell_reason || "";
+}
+
+function syncConfirmSellReasonField(preferredValue = undefined) {
+  const isSell = els.confirmStatus.value === "read_sell";
+  els.confirmSellReasonField.classList.toggle("is-hidden", !isSell);
+  if (!isSell) {
+    els.confirmSellReason.value = "";
+    return;
+  }
+  const nextVal = preferredValue !== undefined
+    ? (preferredValue || "")
+    : (els.confirmSellReason.value || getDefaultSellReason());
+  populateOptionSelect(els.confirmSellReason, getOptionItems("sell_reason"), {
+    currentValue: nextVal,
+  });
+}
+
+function syncEntrySellReasonField(preferredValue = undefined) {
+  const isSell = els.entryStatus.value === "read_sell";
+  els.entrySellReasonField.classList.toggle("is-hidden", !isSell);
+  if (!isSell) {
+    els.entrySellReason.value = "";
+    return;
+  }
+  const nextVal = preferredValue !== undefined
+    ? (preferredValue || "")
+    : (els.entrySellReason.value || getDefaultSellReason());
+  populateOptionSelect(els.entrySellReason, getOptionItems("sell_reason"), {
+    currentValue: nextVal,
+  });
 }
 
 function populateOptionSelect(selectEl, options, { currentValue = "", emptyLabel = "未设置" } = {}) {
@@ -494,18 +555,23 @@ function renderScanDefaultsBar() {
   if (!els.scanDefaultsBar) return;
   const defaultShelf = getDefaultShelf();
   const defaultOwner = getDefaultOwner();
+  const defaultSellReason = getDefaultSellReason();
   const shelfBadge = defaultShelf
     ? `<span class="badge badge-muted">书架：${escapeHtml(defaultShelf)}</span>`
     : `<span class="badge badge-muted">书架：未设默认</span>`;
   const ownerBadge = defaultOwner
     ? `<span class="badge badge-owner">主人：${escapeHtml(defaultOwner)}</span>`
     : `<span class="badge badge-muted">主人：未设默认</span>`;
+  const sellReasonBadge = defaultSellReason
+    ? `<span class="badge badge-sell-reason">出售原因：${escapeHtml(defaultSellReason)}</span>`
+    : "";
 
   els.scanDefaultsBar.innerHTML = `
     <div class="scan-defaults-items">
       <span>新书默认：</span>
       ${shelfBadge}
       ${ownerBadge}
+      ${sellReasonBadge}
     </div>
     <button type="button" class="scan-defaults-link" id="btn-goto-settings">配置默认值</button>
   `;
@@ -523,6 +589,10 @@ function syncBatchSelects() {
     keepLabel: "保持不变",
     clearLabel: "清空主人",
   });
+  populateBatchSelect(els.batchSellReasonSelect, getOptionItems("sell_reason"), {
+    keepLabel: "保持不变",
+    clearLabel: "清空原因",
+  });
 }
 
 function updateBatchUI() {
@@ -536,17 +606,37 @@ function updateBatchUI() {
   const visibleCount = state.books.length;
   els.batchCountLabel.textContent = `已选 ${selectedCount} / 当前列表 ${visibleCount} 本`;
 
-  const hasOptions = getOptionItems("shelf").length > 0 || getOptionItems("owner").length > 0;
+  const hasOptions =
+    getOptionItems("shelf").length > 0 ||
+    getOptionItems("owner").length > 0 ||
+    getOptionItems("sell_reason").length > 0;
   els.batchHint.textContent = hasOptions
     ? "点击卡片勾选，按住 Shift 可区间选择"
-    : "尚未预设书架或主人选项，可前往「设置」添加，或先使用清空";
+    : "尚未预设选项，可前往「设置」添加，或先批量修改状态/清空";
+
+  const batchStatus = els.batchStatusSelect.value;
+  const selectedBooks = state.books.filter((book) => state.selectedBookIds.has(book.id));
+  const allSelectedAreSell =
+    selectedBooks.length > 0 && selectedBooks.every((book) => book.status === "read_sell");
+  const showSellReason =
+    batchStatus === "read_sell" ||
+    (batchStatus === BATCH_KEEP && (state.filterStatus === "read_sell" || allSelectedAreSell));
+  els.batchSellReasonField.classList.toggle("is-hidden", !showSellReason);
+  if (!showSellReason && els.batchSellReasonSelect.value !== BATCH_KEEP) {
+    els.batchSellReasonSelect.value = BATCH_KEEP;
+  }
 
   const hasChange =
-    els.batchShelfSelect.value !== BATCH_KEEP || els.batchOwnerSelect.value !== BATCH_KEEP;
+    batchStatus !== BATCH_KEEP ||
+    (showSellReason && els.batchSellReasonSelect.value !== BATCH_KEEP) ||
+    els.batchShelfSelect.value !== BATCH_KEEP ||
+    els.batchOwnerSelect.value !== BATCH_KEEP;
   els.btnBatchSelectAll.disabled = state.batchSubmitting || visibleCount === 0;
   els.btnBatchInvert.disabled = state.batchSubmitting || visibleCount === 0;
   els.btnBatchClear.disabled = state.batchSubmitting || selectedCount === 0;
   els.btnBatchExit.disabled = state.batchSubmitting;
+  els.batchStatusSelect.disabled = state.batchSubmitting;
+  els.batchSellReasonSelect.disabled = state.batchSubmitting;
   els.batchShelfSelect.disabled = state.batchSubmitting;
   els.batchOwnerSelect.disabled = state.batchSubmitting;
   els.btnBatchApply.disabled = state.batchSubmitting || selectedCount === 0 || !hasChange;
@@ -558,6 +648,8 @@ function setBatchMode(enabled) {
   if (!state.batchMode) {
     state.selectedBookIds.clear();
     state.lastClickedBookIndex = null;
+    els.batchStatusSelect.value = BATCH_KEEP;
+    els.batchSellReasonSelect.value = BATCH_KEEP;
     els.batchShelfSelect.value = BATCH_KEEP;
     els.batchOwnerSelect.value = BATCH_KEEP;
   }
@@ -578,13 +670,34 @@ function syncBatchCardClasses() {
   });
 }
 
-function jumpToShelfFilter({ shelf = undefined, owner = undefined, enterBatch = false } = {}) {
+function jumpToShelfFilter({
+  status = "",
+  sellReason = "",
+  shelf = undefined,
+  owner = undefined,
+  enterBatch = false,
+} = {}) {
+  if (state.ratingTimer) {
+    window.clearTimeout(state.ratingTimer);
+    state.ratingTimer = null;
+  }
   state.filterQ = "";
   els.searchInput.value = "";
-  state.filterStatus = "";
-  els.statusChips.forEach((c) => c.classList.toggle("is-active", (c.dataset.status || "") === ""));
+  state.filterStatus = status || "";
+  els.statusChips.forEach((c) => {
+    c.classList.toggle("is-active", (c.dataset.status || "") === state.filterStatus);
+  });
+  state.filterSellReason = state.filterStatus === "read_sell" ? (sellReason || "") : "";
   state.filterTag = "";
   els.tagFilter.value = "";
+  state.filterRatingPreset = "";
+  state.filterRatingMin = "";
+  state.filterRatingMax = "";
+  state.lastValidRatingParams = {};
+  els.ratingFilter.value = "";
+  els.ratingMinInput.value = "";
+  els.ratingMaxInput.value = "";
+  els.ratingCustomRow.classList.add("is-hidden");
   state.filterShelf = shelf !== undefined ? shelf : "";
   state.filterOwner = owner !== undefined ? owner : "";
   state.batchMode = Boolean(enterBatch);
@@ -592,19 +705,29 @@ function jumpToShelfFilter({ shelf = undefined, owner = undefined, enterBatch = 
   state.lastClickedBookIndex = null;
   if (state.batchMode) {
     syncBatchSelects();
+    els.batchStatusSelect.value = BATCH_KEEP;
+    els.batchSellReasonSelect.value = BATCH_KEEP;
     els.batchShelfSelect.value = BATCH_KEEP;
     els.batchOwnerSelect.value = BATCH_KEEP;
   }
+  renderSellReasonFilterRow();
   updateBatchUI();
   switchTab("shelf");
 }
 
 function renderOptionCategory(category) {
   const isShelf = category === "shelf";
+  const isSellReason = category === "sell_reason";
   const list = getOptionItems(category);
-  const badgeEl = isShelf ? els.settingsShelfDefaultBadge : els.settingsOwnerDefaultBadge;
-  const listEl = isShelf ? els.settingsShelfList : els.settingsOwnerList;
-  const defaultVal = isShelf ? getDefaultShelf() : getDefaultOwner();
+  const badgeEl = isShelf
+    ? els.settingsShelfDefaultBadge
+    : (isSellReason ? els.settingsSellReasonDefaultBadge : els.settingsOwnerDefaultBadge);
+  const listEl = isShelf
+    ? els.settingsShelfList
+    : (isSellReason ? els.settingsSellReasonList : els.settingsOwnerList);
+  const defaultVal = isShelf
+    ? getDefaultShelf()
+    : (isSellReason ? getDefaultSellReason() : getDefaultOwner());
 
   if (badgeEl) {
     badgeEl.textContent = defaultVal ? `默认：${defaultVal}` : "未设默认";
@@ -635,7 +758,9 @@ function renderOptionCategory(category) {
     empty.className = "option-empty";
     empty.textContent = isShelf
       ? "还没有书架选项，在上方添加一个吧"
-      : "还没有主人 / 购买人选项，在上方添加一个吧";
+      : (isSellReason
+        ? "还没有待出售原因选项，在上方添加一个吧"
+        : "还没有主人 / 购买人选项，在上方添加一个吧");
     listEl.appendChild(empty);
     return;
   }
@@ -735,6 +860,10 @@ function renderOptionCategory(category) {
     `;
 
     row.querySelector('[data-action="view-books"]')?.addEventListener("click", () => {
+      if (isSellReason) {
+        jumpToShelfFilter({ status: "read_sell", sellReason: item.name, enterBatch: false });
+        return;
+      }
       jumpToShelfFilter({
         shelf: isShelf ? item.name : undefined,
         owner: isShelf ? undefined : item.name,
@@ -751,6 +880,7 @@ function renderOptionCategory(category) {
         await refreshOptions();
       } catch (err) {
         showToast(`更新默认值失败：${err.message}`);
+      } finally {
         btn.disabled = false;
       }
     });
@@ -760,17 +890,21 @@ function renderOptionCategory(category) {
       renderSettings();
     });
 
-    row.querySelector('[data-action="delete"]')?.addEventListener("click", async () => {
+    row.querySelector('[data-action="delete"]')?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
       const tip = item.book_count > 0
         ? `确定删除预设选项「${item.name}」吗？已有 ${item.book_count} 本书的记录会保留原值，不会被清空。`
         : `确定删除预设选项「${item.name}」吗？`;
       if (!window.confirm(tip)) return;
+      btn.disabled = true;
       try {
         await deleteOption(item.id);
         showToast(`已删除选项「${item.name}」`);
         await Promise.all([refreshOptions(), refreshBooks()]);
       } catch (err) {
         showToast(`删除失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -782,15 +916,18 @@ function renderOptionCategory(category) {
 function renderSettings() {
   const missingShelf = Number(state.managedOptions.unassigned_counts?.shelf || 0);
   const missingOwner = Number(state.managedOptions.unassigned_counts?.owner || 0);
-  if (missingShelf > 0 || missingOwner > 0) {
+  const missingSellReason = Number(state.managedOptions.unassigned_counts?.sell_reason || 0);
+  if (missingShelf > 0 || missingOwner > 0 || missingSellReason > 0) {
     const parts = [];
     if (missingShelf > 0) parts.push(`<strong>${missingShelf}</strong> 本未设置书架`);
     if (missingOwner > 0) parts.push(`<strong>${missingOwner}</strong> 本未设置主人`);
+    if (missingSellReason > 0) parts.push(`<strong>${missingSellReason}</strong> 本「待出售」未设置原因`);
     els.settingsUnassignedBar.innerHTML = `
       <span>当前有 ${parts.join("，")}，可一键筛选并进入批量修改。</span>
       <div class="unassigned-actions">
         ${missingShelf > 0 ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-fix-missing-shelf">批量补全书架</button>` : ""}
         ${missingOwner > 0 ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-fix-missing-owner">批量补全主人</button>` : ""}
+        ${missingSellReason > 0 ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-fix-missing-sell-reason">批量补全出售原因</button>` : ""}
       </div>
     `;
     els.settingsUnassignedBar.classList.remove("is-hidden");
@@ -800,6 +937,9 @@ function renderSettings() {
     els.settingsUnassignedBar.querySelector("#btn-fix-missing-owner")?.addEventListener("click", () => {
       jumpToShelfFilter({ owner: UNASSIGNED_FILTER, enterBatch: true });
     });
+    els.settingsUnassignedBar.querySelector("#btn-fix-missing-sell-reason")?.addEventListener("click", () => {
+      jumpToShelfFilter({ status: "read_sell", sellReason: UNASSIGNED_FILTER, enterBatch: true });
+    });
   } else {
     els.settingsUnassignedBar.classList.add("is-hidden");
     els.settingsUnassignedBar.innerHTML = "";
@@ -807,6 +947,7 @@ function renderSettings() {
 
   renderOptionCategory("shelf");
   renderOptionCategory("owner");
+  renderOptionCategory("sell_reason");
 }
 
 async function refreshOptions() {
@@ -817,8 +958,9 @@ async function refreshOptions() {
     state.managedOptions = {
       shelves: data.shelves || [],
       owners: data.owners || [],
-      defaults: data.defaults || { shelf: null, owner: null },
-      unassigned_counts: data.unassigned_counts || { shelf: 0, owner: 0 },
+      sell_reasons: data.sell_reasons || [],
+      defaults: data.defaults || { shelf: null, owner: null, sell_reason: null },
+      unassigned_counts: data.unassigned_counts || { shelf: 0, owner: 0, sell_reason: 0 },
     };
     renderScanDefaultsBar();
     syncBatchSelects();
@@ -955,9 +1097,22 @@ async function applyBatchUpdate() {
     return;
   }
 
+  const statusChoice = els.batchStatusSelect.value;
+  const sellReasonChoice = els.batchSellReasonSelect.value;
+  const sellReasonVisible = !els.batchSellReasonField.classList.contains("is-hidden");
   const shelfChoice = els.batchShelfSelect.value;
   const ownerChoice = els.batchOwnerSelect.value;
   const payload = { book_ids: bookIds };
+  if (statusChoice !== BATCH_KEEP) {
+    payload.status = statusChoice;
+  }
+  if (sellReasonVisible) {
+    if (sellReasonChoice === BATCH_CLEAR) {
+      payload.sell_reason = null;
+    } else if (sellReasonChoice !== BATCH_KEEP) {
+      payload.sell_reason = sellReasonChoice;
+    }
+  }
   if (shelfChoice === BATCH_CLEAR) {
     payload.shelf = null;
   } else if (shelfChoice !== BATCH_KEEP) {
@@ -968,8 +1123,13 @@ async function applyBatchUpdate() {
   } else if (ownerChoice !== BATCH_KEEP) {
     payload.owner = ownerChoice;
   }
-  if (!("shelf" in payload) && !("owner" in payload)) {
-    showToast("请至少选择要修改的书架或主人");
+  if (
+    !("status" in payload) &&
+    !("sell_reason" in payload) &&
+    !("shelf" in payload) &&
+    !("owner" in payload)
+  ) {
+    showToast("请至少选择一项要修改的属性");
     return;
   }
 
@@ -1089,6 +1249,106 @@ function updateOwners(owners) {
   return filterInvalidated;
 }
 
+function buildRatingQueryParams({ showError = true } = {}) {
+  const preset = state.filterRatingPreset || "";
+  if (!preset) {
+    return { ok: true, params: {} };
+  }
+  if (preset === "unrated") {
+    return { ok: true, params: { unrated: true } };
+  }
+  if (preset.startsWith("gte:")) {
+    const val = Number(preset.slice(4));
+    if (Number.isFinite(val) && val >= 0 && val <= 10) {
+      return { ok: true, params: { rating_min: val } };
+    }
+    return { ok: true, params: {} };
+  }
+  if (preset.startsWith("lt:")) {
+    const val = Number(preset.slice(3));
+    if (Number.isFinite(val) && val > 0 && val <= 10) {
+      return { ok: true, params: { rating_lt: val } };
+    }
+    return { ok: true, params: {} };
+  }
+  if (preset === "custom") {
+    const parseBound = (raw) => {
+      const cleaned = String(raw ?? "").trim();
+      if (!cleaned) return null;
+      const num = Number(cleaned);
+      if (!Number.isFinite(num) || num < 0 || num > 10) return Number.NaN;
+      return num;
+    };
+    const minVal = parseBound(state.filterRatingMin);
+    const maxVal = parseBound(state.filterRatingMax);
+    if (Number.isNaN(minVal) || Number.isNaN(maxVal)) {
+      if (showError) showToast("豆瓣评分需在 0 到 10 之间");
+      return { ok: false, params: {} };
+    }
+    if (minVal !== null && maxVal !== null && minVal > maxVal) {
+      if (showError) showToast("最低评分不能高于最高评分");
+      return { ok: false, params: {} };
+    }
+    const params = {};
+    if (minVal !== null) params.rating_min = minVal;
+    if (maxVal !== null) params.rating_max = maxVal;
+    return { ok: true, params };
+  }
+  return { ok: true, params: {} };
+}
+
+function renderSellReasonFilterRow() {
+  if (!els.sellReasonFilterRow) return;
+  if (state.filterStatus !== "read_sell") {
+    els.sellReasonFilterRow.classList.add("is-hidden");
+    els.sellReasonFilterRow.innerHTML = "";
+    return;
+  }
+  els.sellReasonFilterRow.classList.remove("is-hidden");
+  els.sellReasonFilterRow.innerHTML = "";
+
+  const label = document.createElement("span");
+  label.className = "meta-line";
+  label.textContent = "出售原因：";
+  els.sellReasonFilterRow.appendChild(label);
+
+  const items = [
+    { value: "", text: "全部原因" },
+    { value: UNASSIGNED_FILTER, text: "未设置原因" },
+    ...state.sellReasons.map((name) => ({ value: name, text: name })),
+  ];
+  const fragment = document.createDocumentFragment();
+  for (const item of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `chip${state.filterSellReason === item.value ? " is-active" : ""}`;
+    btn.dataset.sellReason = item.value;
+    btn.textContent = item.text;
+    btn.addEventListener("click", () => {
+      state.filterSellReason = item.value;
+      renderSellReasonFilterRow();
+      refreshBooks();
+    });
+    fragment.appendChild(btn);
+  }
+  els.sellReasonFilterRow.appendChild(fragment);
+}
+
+function updateSellReasons(sellReasons) {
+  state.sellReasons = sellReasons || [];
+  const currentFilter = state.filterSellReason;
+  const keepFilter =
+    !currentFilter ||
+    currentFilter === UNASSIGNED_FILTER ||
+    state.sellReasons.includes(currentFilter);
+  const filterInvalidated = !keepFilter && Boolean(currentFilter);
+  if (filterInvalidated) {
+    state.filterSellReason = "";
+  }
+  renderSellReasonFilterRow();
+  return filterInvalidated;
+}
+
 function updateTags(tags) {
   state.tags = tags || [];
   const currentTag = state.filterTag;
@@ -1147,6 +1407,10 @@ function renderBooks() {
       ? `<span class="badge badge-owner">主人：${escapeHtml(book.owner)}</span>`
       : "";
     const statusLabel = STATUS_LABELS[book.status] || book.status;
+    const statusBadgeClass = book.status === "read_sell" ? "badge-sell" : "badge-accent";
+    const sellReasonBadge = book.status === "read_sell" && book.sell_reason
+      ? `<span class="badge badge-sell-reason">原因：${escapeHtml(book.sell_reason)}</span>`
+      : "";
     const sourceLabel = SOURCE_LABELS[book.source] || book.source || "未知";
     const pendingBadge = state.pendingByIsbn.has(book.isbn)
       ? `<span class="badge badge-gold">待补全</span>`
@@ -1168,7 +1432,8 @@ function renderBooks() {
         <p class="book-meta">${escapeHtml(book.author || "未知作者")}</p>
         <p class="book-meta">${escapeHtml([book.publisher, book.pub_date].filter(Boolean).join(" · ") || book.isbn)}</p>
         <div class="book-badges">
-          <span class="badge badge-accent">${escapeHtml(statusLabel)}</span>
+          <span class="badge ${statusBadgeClass}">${escapeHtml(statusLabel)}</span>
+          ${sellReasonBadge}
           ${pendingBadge}
           <span class="badge badge-muted">来源：${escapeHtml(sourceLabel)}</span>
           ${ratingBadge}
@@ -1214,15 +1479,28 @@ function renderBooks() {
   attachCoverFallbacks(els.bookGrid);
 }
 
-async function refreshBooks() {
+async function refreshBooks({ fromRatingInput = false } = {}) {
+  const ratingFilter = buildRatingQueryParams({ showError: fromRatingInput });
+  let ratingParams;
+  if (ratingFilter.ok) {
+    ratingParams = ratingFilter.params;
+    state.lastValidRatingParams = ratingFilter.params;
+  } else if (fromRatingInput) {
+    state.booksReqSeq += 1;
+    return;
+  } else {
+    ratingParams = state.lastValidRatingParams;
+  }
   const seq = ++state.booksReqSeq;
   try {
     const data = await listBooks({
       q: state.filterQ,
       status: state.filterStatus,
+      sell_reason: state.filterStatus === "read_sell" ? state.filterSellReason : "",
       shelf: state.filterShelf,
       owner: state.filterOwner,
       tag: state.filterTag,
+      ...ratingParams,
     });
     if (seq !== state.booksReqSeq) return;
     state.books = data.items || [];
@@ -1238,8 +1516,9 @@ async function refreshBooks() {
     els.shelfTotal.textContent = String(data.total ?? state.books.length);
     const shelfReset = updateShelves(data.shelves);
     const ownerReset = updateOwners(data.owners);
+    const reasonReset = updateSellReasons(data.sell_reasons);
     updateTags(data.tags);
-    if (shelfReset || ownerReset) {
+    if (shelfReset || ownerReset || reasonReset) {
       refreshBooks();
       return;
     }
@@ -1662,7 +1941,12 @@ function openConfirmModal(metadata, { enrichItem = null, existingBook = null } =
     </div>
   `;
   attachCoverFallbacks(els.confirmBody);
-  els.confirmStatus.value = isEnrich ? (existingBook?.status || "unread") : "unread";
+  const initialStatus = isEnrich ? (existingBook?.status || "unread") : "unread";
+  els.confirmStatus.value = initialStatus;
+  const initialSellReason = initialStatus === "read_sell"
+    ? (existingBook?.status === "read_sell" ? (existingBook.sell_reason || "") : getDefaultSellReason())
+    : "";
+  syncConfirmSellReasonField(initialSellReason);
   const initialShelf = isEnrich
     ? (existingBook ? (existingBook.shelf || enrichItem.shelf || "") : (enrichItem.shelf || getDefaultShelf()))
     : getDefaultShelf();
@@ -1683,6 +1967,8 @@ function openEntryModal({
   book = null,
   metadata = null,
   prefillIsbn = "",
+  prefillStatus = undefined,
+  prefillSellReason = undefined,
   prefillShelf = undefined,
   prefillOwner = undefined,
   prefillNote = "",
@@ -1702,6 +1988,7 @@ function openEntryModal({
     els.entryPublisher.value = book.publisher || "";
     els.entryPubDate.value = book.pub_date || "";
     els.entryStatus.value = book.status || "unread";
+    syncEntrySellReasonField(book.status === "read_sell" ? (book.sell_reason || "") : "");
     populateOptionSelect(els.entryShelf, getOptionItems("shelf"), { currentValue: book.shelf || "" });
     populateOptionSelect(els.entryOwner, getOptionItems("owner"), { currentValue: book.owner || "" });
     els.entryTags.value = formatTagsInput(book.tags);
@@ -1715,7 +2002,12 @@ function openEntryModal({
     els.entryTranslator.value = metadata?.translator || "";
     els.entryPublisher.value = metadata?.publisher || "";
     els.entryPubDate.value = metadata?.pub_date || "";
-    els.entryStatus.value = metadata ? (els.confirmStatus.value || "unread") : "unread";
+    const statusVal = prefillStatus || (metadata ? (els.confirmStatus.value || "unread") : "unread");
+    els.entryStatus.value = statusVal;
+    const reasonVal = statusVal === "read_sell"
+      ? (prefillSellReason !== undefined ? prefillSellReason : getDefaultSellReason())
+      : "";
+    syncEntrySellReasonField(reasonVal);
     const shelfVal = prefillShelf !== undefined ? prefillShelf : getDefaultShelf();
     const ownerVal = prefillOwner !== undefined ? prefillOwner : getDefaultOwner();
     populateOptionSelect(els.entryShelf, getOptionItems("shelf"), { currentValue: shelfVal || "" });
@@ -1745,9 +2037,13 @@ function renderDetailHeaderBadges(book) {
     ? `<span class="badge badge-gold">豆瓣 ${escapeHtml(book.douban_rating.toFixed(1))}</span>`
     : "";
   const sourceLabel = SOURCE_LABELS[book.source] || book.source;
+  const sellReasonHtml = book.status === "read_sell" && book.sell_reason
+    ? `<span class="badge badge-sell-reason">原因：${escapeHtml(book.sell_reason)}</span>`
+    : "";
   container.innerHTML = `
     <span class="badge badge-muted">来源：${escapeHtml(sourceLabel)}</span>
     ${ratingHtml}
+    ${sellReasonHtml}
     ${book.shelf ? `<span class="badge badge-accent">书架：${escapeHtml(book.shelf)}</span>` : ""}
     ${book.owner ? `<span class="badge badge-owner">主人：${escapeHtml(book.owner)}</span>` : ""}
   `;
@@ -1793,6 +2089,13 @@ function openDetailModal(book) {
       </label>
     </div>
 
+    <div class="detail-sell-reason-row${book.status === "read_sell" ? "" : " is-hidden"}" id="detail-sell-reason-row">
+      <label class="field">
+        <span>待出售原因</span>
+        <select id="detail-sell-reason-select"></select>
+      </label>
+    </div>
+
     ${book.tags?.length ? `<div class="detail-section"><strong>标签</strong><div class="detail-tags">${book.tags.map((t) => `<button type="button" class="tag-pill tag-pill-btn" data-filter-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`).join("")}</div></div>` : ""}
     ${book.note ? `<div class="detail-section"><strong>备注</strong><p>${escapeHtml(book.note)}</p></div>` : ""}
     ${book.description ? `<div class="detail-section"><strong>简介</strong><p>${escapeHtml(book.description)}</p></div>` : ""}
@@ -1825,27 +2128,114 @@ function openDetailModal(book) {
   const pendingItem = state.pendingByIsbn.get(book.isbn) || null;
   els.btnDetailRetry.classList.toggle("is-hidden", !pendingItem);
 
+  const fieldSeq = {
+    status: 0,
+    sell_reason: 0,
+    shelf: 0,
+    owner: 0,
+  };
+
   const statusSelect = document.getElementById("detail-status-select");
+  const sellReasonRow = document.getElementById("detail-sell-reason-row");
+  const sellReasonSelect = document.getElementById("detail-sell-reason-select");
+  const syncDetailSellReasonRow = (currentStatus, currentReason) => {
+    const isSell = currentStatus === "read_sell";
+    sellReasonRow?.classList.toggle("is-hidden", !isSell);
+    if (isSell) {
+      populateOptionSelect(sellReasonSelect, getOptionItems("sell_reason"), {
+        currentValue: currentReason || "",
+      });
+    } else if (sellReasonSelect) {
+      sellReasonSelect.value = "";
+    }
+  };
+  syncDetailSellReasonRow(book.status, book.sell_reason);
+
+  let statusReasonBusy = false;
+  const setStatusReasonDisabled = (disabled) => {
+    statusReasonBusy = disabled;
+    if (statusSelect) statusSelect.disabled = disabled;
+    if (sellReasonSelect) sellReasonSelect.disabled = disabled;
+  };
+
   statusSelect?.addEventListener("change", async () => {
+    if (statusReasonBusy) return;
+    const reqSeq = ++fieldSeq.status;
+    fieldSeq.sell_reason += 1;
+    const prevStatus = state.detailBook?.status || book.status;
+    const prevReason = state.detailBook?.sell_reason || null;
+    const nextStatus = statusSelect.value;
+    const patch = { status: nextStatus };
+    if (nextStatus === "read_sell") {
+      if (prevStatus !== "read_sell" && getDefaultSellReason()) {
+        patch.sell_reason = getDefaultSellReason();
+      }
+    } else {
+      patch.sell_reason = null;
+    }
+    setStatusReasonDisabled(true);
     try {
-      const updated = await updateBook(book.id, { status: statusSelect.value });
-      if (!isSameDetail()) return;
-      state.detailBook = { ...state.detailBook, status: updated.status, updated_at: updated.updated_at };
+      const updated = await updateBook(book.id, patch);
+      if (!isSameDetail() || reqSeq !== fieldSeq.status) return;
+      state.detailBook = {
+        ...state.detailBook,
+        status: updated.status,
+        sell_reason: updated.sell_reason,
+        updated_at: updated.updated_at,
+      };
+      statusSelect.value = updated.status;
+      syncDetailSellReasonRow(updated.status, updated.sell_reason);
+      renderDetailHeaderBadges(state.detailBook);
       showToast("状态已更新");
       refreshBooks();
+      refreshOptions();
     } catch (err) {
-      if (!isSameDetail()) return;
+      if (!isSameDetail() || reqSeq !== fieldSeq.status) return;
       showToast(`更新失败：${err.message}`);
-      statusSelect.value = state.detailBook?.status || book.status;
+      statusSelect.value = prevStatus;
+      syncDetailSellReasonRow(prevStatus, prevReason);
+    } finally {
+      if (isSameDetail() && reqSeq === fieldSeq.status) {
+        setStatusReasonDisabled(false);
+      }
+    }
+  });
+
+  sellReasonSelect?.addEventListener("change", async () => {
+    if (statusReasonBusy || state.detailBook?.status !== "read_sell") return;
+    const reqSeq = ++fieldSeq.sell_reason;
+    const prevReason = state.detailBook?.sell_reason || "";
+    setStatusReasonDisabled(true);
+    try {
+      const updated = await updateBook(book.id, { sell_reason: sellReasonSelect.value || null });
+      if (!isSameDetail() || reqSeq !== fieldSeq.sell_reason) return;
+      state.detailBook = {
+        ...state.detailBook,
+        sell_reason: updated.sell_reason,
+        updated_at: updated.updated_at,
+      };
+      renderDetailHeaderBadges(state.detailBook);
+      showToast("出售原因已更新");
+      refreshBooks();
+      refreshOptions();
+    } catch (err) {
+      if (!isSameDetail() || reqSeq !== fieldSeq.sell_reason) return;
+      showToast(`更新失败：${err.message}`);
+      sellReasonSelect.value = prevReason;
+    } finally {
+      if (isSameDetail() && reqSeq === fieldSeq.sell_reason) {
+        setStatusReasonDisabled(false);
+      }
     }
   });
 
   const shelfSelect = document.getElementById("detail-shelf-select");
   populateOptionSelect(shelfSelect, getOptionItems("shelf"), { currentValue: book.shelf || "" });
   shelfSelect?.addEventListener("change", async () => {
+    const reqSeq = ++fieldSeq.shelf;
     try {
       const updated = await updateBook(book.id, { shelf: shelfSelect.value || null });
-      if (!isSameDetail()) return;
+      if (!isSameDetail() || reqSeq !== fieldSeq.shelf) return;
       state.detailBook = { ...state.detailBook, shelf: updated.shelf, updated_at: updated.updated_at };
       renderDetailHeaderBadges(state.detailBook);
       showToast("书架位置已更新");
@@ -1853,7 +2243,7 @@ function openDetailModal(book) {
       refreshOptions();
       refreshUnresolved();
     } catch (err) {
-      if (!isSameDetail()) return;
+      if (!isSameDetail() || reqSeq !== fieldSeq.shelf) return;
       showToast(`更新失败：${err.message}`);
       shelfSelect.value = state.detailBook?.shelf || "";
     }
@@ -1862,9 +2252,10 @@ function openDetailModal(book) {
   const ownerSelect = document.getElementById("detail-owner-select");
   populateOptionSelect(ownerSelect, getOptionItems("owner"), { currentValue: book.owner || "" });
   ownerSelect?.addEventListener("change", async () => {
+    const reqSeq = ++fieldSeq.owner;
     try {
       const updated = await updateBook(book.id, { owner: ownerSelect.value || null });
-      if (!isSameDetail()) return;
+      if (!isSameDetail() || reqSeq !== fieldSeq.owner) return;
       state.detailBook = { ...state.detailBook, owner: updated.owner, updated_at: updated.updated_at };
       renderDetailHeaderBadges(state.detailBook);
       showToast("主人已更新");
@@ -1872,7 +2263,7 @@ function openDetailModal(book) {
       refreshOptions();
       refreshUnresolved();
     } catch (err) {
-      if (!isSameDetail()) return;
+      if (!isSameDetail() || reqSeq !== fieldSeq.owner) return;
       showToast(`更新失败：${err.message}`);
       ownerSelect.value = state.detailBook?.owner || "";
     }
@@ -1881,7 +2272,7 @@ function openDetailModal(book) {
   openModal(els.detailModal);
 }
 
-async function saveMetadataToLibrary(metadata, status, shelf, owner, tags) {
+async function saveMetadataToLibrary(metadata, status, shelf, owner, tags, sellReason = undefined) {
   const payload = {
     isbn: metadata.isbn,
     title: metadata.title,
@@ -1900,6 +2291,9 @@ async function saveMetadataToLibrary(metadata, status, shelf, owner, tags) {
     status,
     tags: tags ?? metadata.tags ?? [],
   };
+  if (status === "read_sell" && sellReason !== undefined) {
+    payload.sell_reason = sellReason || null;
+  }
   if (shelf !== undefined) {
     payload.shelf = shelf || null;
   }
@@ -2217,6 +2611,10 @@ function bindEvents() {
       if (enrichItem) {
         const editedTags = parseTagsInput(els.confirmTags.value);
         const mergedTags = mergeTags(existingBook?.tags, editedTags);
+        const chosenStatus = els.confirmStatus.value || existingBook?.status || "unread";
+        const chosenSellReason = chosenStatus === "read_sell"
+          ? (els.confirmSellReason.value || null)
+          : null;
         const res = await enrichUnresolved(enrichItem.id, {
           title: metadata.title,
           subtitle: metadata.subtitle,
@@ -2231,7 +2629,8 @@ function bindEvents() {
           douban_url: metadata.douban_url,
           cover_url: metadata.cover_url,
           source: metadata.source || "manual",
-          status: els.confirmStatus.value || existingBook?.status || "unread",
+          status: chosenStatus,
+          sell_reason: chosenSellReason,
           shelf: els.confirmShelf.value || null,
           owner: els.confirmOwner.value || null,
           tags: mergedTags,
@@ -2246,12 +2645,17 @@ function bindEvents() {
         return;
       }
 
+      const chosenStatus = els.confirmStatus.value;
+      const chosenSellReason = chosenStatus === "read_sell"
+        ? (els.confirmSellReason.value || null)
+        : undefined;
       const saved = await saveMetadataToLibrary(
         metadata,
-        els.confirmStatus.value,
+        chosenStatus,
         els.confirmShelf.value || null,
         els.confirmOwner.value || null,
-        parseTagsInput(els.confirmTags.value)
+        parseTagsInput(els.confirmTags.value),
+        chosenSellReason
       );
       if (isStillCurrent()) {
         closeModal(els.confirmModal);
@@ -2287,12 +2691,18 @@ function bindEvents() {
   els.btnConfirmEdit.addEventListener("click", () => {
     const metadata = state.pendingMetadata;
     const editedTags = parseTagsInput(els.confirmTags.value);
+    const chosenStatus = els.confirmStatus.value || "unread";
+    const chosenSellReason = chosenStatus === "read_sell"
+      ? (els.confirmSellReason.value || "")
+      : "";
     const chosenShelf = els.confirmShelf.value || "";
     const chosenOwner = els.confirmOwner.value || "";
     closeModal(els.confirmModal);
     if (metadata) {
       openEntryModal({
         metadata: { ...metadata, tags: editedTags },
+        prefillStatus: chosenStatus,
+        prefillSellReason: chosenSellReason,
         prefillShelf: chosenShelf,
         prefillOwner: chosenOwner,
       });
@@ -2317,6 +2727,9 @@ function bindEvents() {
       publisher: els.entryPublisher.value.trim() || null,
       pub_date: els.entryPubDate.value.trim() || null,
       status: els.entryStatus.value,
+      sell_reason: els.entryStatus.value === "read_sell"
+        ? (els.entrySellReason.value || null)
+        : null,
       shelf: els.entryShelf.value || null,
       owner: els.entryOwner.value || null,
       tags: parseTagsInput(els.entryTags.value),
@@ -2599,6 +3012,61 @@ function bindEvents() {
     refreshBooks();
   });
 
+  els.ratingFilter.addEventListener("change", () => {
+    if (state.ratingTimer) {
+      window.clearTimeout(state.ratingTimer);
+      state.ratingTimer = null;
+    }
+    const preset = els.ratingFilter.value;
+    state.filterRatingPreset = preset;
+    els.ratingCustomRow.classList.toggle("is-hidden", preset !== "custom");
+    if (preset === "custom") {
+      els.ratingMinInput.focus();
+      refreshBooks({ fromRatingInput: true });
+      return;
+    }
+    state.filterRatingMin = "";
+    state.filterRatingMax = "";
+    state.lastValidRatingParams = {};
+    els.ratingMinInput.value = "";
+    els.ratingMaxInput.value = "";
+    refreshBooks();
+  });
+
+  const scheduleCustomRatingRefresh = () => {
+    if (state.ratingTimer) window.clearTimeout(state.ratingTimer);
+    state.ratingTimer = window.setTimeout(() => {
+      state.ratingTimer = null;
+      refreshBooks({ fromRatingInput: true });
+    }, 300);
+  };
+
+  els.ratingMinInput.addEventListener("input", () => {
+    state.filterRatingMin = els.ratingMinInput.value;
+    scheduleCustomRatingRefresh();
+  });
+
+  els.ratingMaxInput.addEventListener("input", () => {
+    state.filterRatingMax = els.ratingMaxInput.value;
+    scheduleCustomRatingRefresh();
+  });
+
+  els.btnRatingCustomClear.addEventListener("click", () => {
+    if (state.ratingTimer) {
+      window.clearTimeout(state.ratingTimer);
+      state.ratingTimer = null;
+    }
+    state.filterRatingMin = "";
+    state.filterRatingMax = "";
+    state.lastValidRatingParams = {};
+    els.ratingMinInput.value = "";
+    els.ratingMaxInput.value = "";
+    refreshBooks({ fromRatingInput: true });
+  });
+
+  els.confirmStatus.addEventListener("change", () => syncConfirmSellReasonField());
+  els.entryStatus.addEventListener("change", () => syncEntrySellReasonField());
+
   els.btnToggleBatch.addEventListener("click", () => {
     setBatchMode(!state.batchMode);
   });
@@ -2636,6 +3104,8 @@ function bindEvents() {
     setBatchMode(false);
   });
 
+  els.batchStatusSelect.addEventListener("change", () => updateBatchUI());
+  els.batchSellReasonSelect.addEventListener("change", () => updateBatchUI());
   els.batchShelfSelect.addEventListener("change", () => updateBatchUI());
   els.batchOwnerSelect.addEventListener("change", () => updateBatchUI());
   els.btnBatchApply.addEventListener("click", () => applyBatchUpdate());
@@ -2688,6 +3158,30 @@ function bindEvents() {
     }
   });
 
+  els.addSellReasonForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submitBtn = els.addSellReasonForm.querySelector('button[type="submit"]');
+    if (submitBtn?.disabled) return;
+    const name = els.newSellReasonInput.value.trim();
+    if (!name) {
+      els.newSellReasonInput.focus();
+      return;
+    }
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await createOption({ category: "sell_reason", name, is_default: false });
+      if (els.newSellReasonInput.value.trim() === name) {
+        els.newSellReasonInput.value = "";
+      }
+      showToast(`已添加待出售原因「${name}」`);
+      await Promise.all([refreshOptions(), refreshBooks()]);
+    } catch (err) {
+      showToast(`添加失败：${err.message}`);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
   els.olEnabledInput.addEventListener("change", () => {
     if (state.olSettings === null) return;
     state.olSettingsDirty = true;
@@ -2721,7 +3215,11 @@ function bindEvents() {
   els.statusChips.forEach((chip) => {
     chip.addEventListener("click", () => {
       state.filterStatus = chip.dataset.status || "";
+      if (state.filterStatus !== "read_sell") {
+        state.filterSellReason = "";
+      }
       els.statusChips.forEach((c) => c.classList.toggle("is-active", c === chip));
+      renderSellReasonFilterRow();
       refreshBooks();
     });
   });

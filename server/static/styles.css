@@ -252,6 +252,16 @@ h2 {
   color: #3a5a73;
 }
 
+.badge-sell {
+  background: #fdf1e6;
+  color: #a65722;
+}
+
+.badge-sell-reason {
+  background: #faecea;
+  color: #8f3e34;
+}
+
 .badge-danger {
   background: var(--danger-soft);
   color: var(--danger);
@@ -483,6 +493,8 @@ h2 {
 
 input[type="text"],
 input[type="search"],
+input[type="number"],
+input[type="url"],
 select,
 textarea {
   font: inherit;
@@ -742,8 +754,42 @@ textarea:focus {
 
 .search-filter-row {
   display: grid;
-  grid-template-columns: 1fr 140px 140px 140px;
+  grid-template-columns: minmax(210px, 1.6fr) repeat(4, minmax(115px, 1fr));
   gap: 10px;
+}
+
+.rating-custom-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+.rating-custom-row input[type="number"] {
+  width: 132px;
+  flex: 0 1 132px;
+}
+
+.rating-custom-sep {
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+.sell-reason-chip-row {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #fbf8f2;
+  border: 1px dashed var(--border);
+  align-items: center;
+}
+
+.sell-reason-chip-row .chip {
+  font-size: 0.8rem;
+  padding: 4px 11px;
 }
 
 /* Batch bar */
@@ -797,13 +843,15 @@ textarea:focus {
 }
 
 .batch-bar-controls {
-  display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px;
-  align-items: end;
+  align-items: center;
 }
 
 .batch-field {
+  flex: 1 1 155px;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -955,6 +1003,12 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.option-list-wide {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .option-row {
@@ -1351,6 +1405,10 @@ textarea:focus {
   gap: 10px;
 }
 
+.detail-sell-reason-row {
+  margin-top: 10px;
+}
+
 .modal-actions {
   margin-top: 16px;
   display: flex;
@@ -1405,14 +1463,15 @@ textarea:focus {
 
 @media (max-width: 720px) {
   .search-filter-row {
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
   }
 
   .search-filter-row input[type="search"] {
     grid-column: 1 / -1;
   }
 
-  .settings-grid {
+  .settings-grid,
+  .option-list-wide {
     grid-template-columns: 1fr;
   }
 
@@ -1421,7 +1480,8 @@ textarea:focus {
   }
 
   .batch-bar-controls {
-    grid-template-columns: 1fr 1fr;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .batch-bar-controls .btn-primary {
@@ -1430,13 +1490,17 @@ textarea:focus {
 }
 
 @media (max-width: 520px) {
-  .search-filter-row,
   .confirm-form,
   .form-grid,
   .form-row-3,
   .detail-quick-row,
   .batch-bar-controls {
     grid-template-columns: 1fr;
+  }
+
+  .rating-custom-row input[type="number"] {
+    flex: 1 1 110px;
+    width: auto;
   }
 
   .toggle-chip {

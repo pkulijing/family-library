@@ -780,8 +780,8 @@ def test_options_api_defaults_batch_update_and_export(tmp_path):
         opts = client.get("/api/options")
         assert opts.status_code == 200
         opts_data = opts.json()
-        assert opts_data["defaults"] == {"shelf": "客厅书柜-1", "owner": "爸爸"}
-        assert opts_data["unassigned_counts"] == {"shelf": 1, "owner": 1}
+        assert opts_data["defaults"] == {"shelf": "客厅书柜-1", "owner": "爸爸", "sell_reason": None}
+        assert opts_data["unassigned_counts"] == {"shelf": 1, "owner": 1, "sell_reason": 0}
         assert {item["name"]: item["book_count"] for item in opts_data["shelves"]} == {
             "客厅书柜-1": 1,
             "书房A": 1,
@@ -996,3 +996,169 @@ def test_openlibrary_settings_api_hot_reload_and_persistence(tmp_path):
             assert after_clear.status_code == 200
             assert after_clear.json()["proxy"] is None
             assert after_clear.json()["env_default_proxy"] == "http://env-proxy:7897"
+
+
+def test_douban_rating_filters_and_sell_reason_lifecycle(tmp_path):
+    from app.models import DEFAULT_SELL_REASONS
+
+    client, _, _ = _make_client(tmp_path)
+    with client:
+        # 1. Pre-seeded sell_reason options exist and can be managed
+        opts = client.get("/api/options").json()
+        assert [item["name"] for item in opts["sell_reasons"]] == list(DEFAULT_SELL_REASONS)
+        assert opts["defaults"]["sell_reason"] is None
+
+        first_reason_id = opts["sell_reasons"][0]["id"]
+        assert client.patch(
+            f"/api/options/{first_reason_id}",
+            json={"is_default": True},
+        ).status_code == 200
+        assert client.get("/api/options").json()["defaults"]["sell_reason"] == DEFAULT_SELL_REASONS[0]
+
+        # 2. Non-read_sell book ignores default sell_reason and rejects explicit sell_reason
+        unread_resp = client.post(
+            "/api/books",
+            json={"isbn": "9787111544937", "title": "高分好书", "douban_rating": 9.3, "status": "unread"},
+        )
+        assert unread_resp.status_code == 201
+        unread_book = unread_resp.json()
+        assert unread_book["sell_reason"] is None
+
+        bad_create = client.post(
+            "/api/books",
+            json={
+                "isbn": "9787544291170",
+                "title": "非法原因书",
+                "status": "reading",
+                "sell_reason": "太旧了或破损",
+            },
+        )
+        assert bad_create.status_code == 422
+
+        # 3. read_sell book receives default sell_reason when omitted, respects explicit None
+        sell_default_resp = client.post(
+            "/api/books",
+            json={
+                "isbn": "9787544291170",
+                "title": "待售默认原因",
+                "douban_rating": 6.5,
+                "status": "read_sell",
+            },
+        )
+        assert sell_default_resp.status_code == 201
+        sell_default = sell_default_resp.json()
+        assert sell_default["sell_reason"] == DEFAULT_SELL_REASONS[0]
+
+        sell_blank_resp = client.post(
+            "/api/books",
+            json={
+                "isbn": "9780131103627",
+                "title": "待售无原因",
+                "douban_rating": 7.5,
+                "status": "read_sell",
+                "sell_reason": None,
+            },
+        )
+        assert sell_blank_resp.status_code == 201
+        sell_blank = sell_blank_resp.json()
+        assert sell_blank["sell_reason"] is None
+
+        unrated_resp = client.post(
+            "/api/books",
+            json={"isbn": "9787302054900", "title": "暂无评分书", "douban_rating": None},
+        )
+        assert unrated_resp.status_code == 201
+        unrated_book = unrated_resp.json()
+
+        # 4. Rating filters and sell_reason filters on GET /api/books
+        assert [b["id"] for b in client.get("/api/books", params={"rating_min": 8.0}).json()["items"]] == [
+            unread_book["id"]
+        ]
+        assert {
+            b["id"] for b in client.get("/api/books", params={"rating_lt": 8.0}).json()["items"]
+        } == {sell_default["id"], sell_blank["id"]}
+        assert [
+            b["id"] for b in client.get("/api/books", params={"rating_min": 7.0, "rating_max": 8.0}).json()["items"]
+        ] == [sell_blank["id"]]
+        assert [b["id"] for b in client.get("/api/books", params={"unrated": True}).json()["items"]] == [
+            unrated_book["id"]
+        ]
+        assert [
+            b["id"] for b in client.get("/api/books", params={"sell_reason": DEFAULT_SELL_REASONS[0]}).json()["items"]
+        ] == [sell_default["id"]]
+        assert [
+            b["id"] for b in client.get("/api/books", params={"sell_reason": "__none__"}).json()["items"]
+        ] == [sell_blank["id"]]
+        assert client.get("/api/books", params={"rating_min": 11}).status_code == 422
+        assert client.get("/api/books", params={"rating_lt": 0}).status_code == 422
+
+        # 5. Rename sell_reason syncs books
+        assert client.patch(
+            f"/api/options/{first_reason_id}",
+            json={"name": "读完不留", "sync_books": True},
+        ).status_code == 200
+        assert client.get(f"/api/books/{sell_default['id']}").json()["sell_reason"] == "读完不留"
+
+        # 6. PATCH /api/books/{id} clears sell_reason when leaving read_sell and rejects mismatch
+        assert client.patch(
+            f"/api/books/{unread_book['id']}",
+            json={"sell_reason": "太旧了或破损"},
+        ).status_code == 400
+        assert client.patch(
+            f"/api/books/{unread_book['id']}",
+            json={"status": "read_keep", "sell_reason": "太旧了或破损"},
+        ).status_code == 422
+        switched = client.patch(f"/api/books/{sell_default['id']}", json={"status": "read_keep"})
+        assert switched.status_code == 200
+        assert switched.json()["sell_reason"] is None
+
+        # 7. PATCH /api/books/batch updates status & sell_reason and enforces invariant
+        assert client.patch(
+            "/api/books/batch",
+            json={"book_ids": [unread_book["id"]], "sell_reason": "太旧了或破损"},
+        ).status_code == 400
+        assert client.patch(
+            "/api/books/batch",
+            json={"book_ids": [unread_book["id"]], "status": None},
+        ).status_code == 400
+        batch_ok = client.patch(
+            "/api/books/batch",
+            json={
+                "book_ids": [sell_default["id"], sell_blank["id"]],
+                "status": "read_sell",
+                "sell_reason": "太旧了或破损",
+            },
+        )
+        assert batch_ok.status_code == 200
+        assert batch_ok.json() == {"updated": 2}
+        assert client.get(f"/api/books/{sell_blank['id']}").json()["sell_reason"] == "太旧了或破损"
+
+        # 8. Export includes options.sell_reasons and book.sell_reason
+        exported = client.get("/api/export").json()
+        assert "sell_reasons" in exported["options"]
+        assert "读完不留" in [item["name"] for item in exported["options"]["sell_reasons"]]
+        exported_blank = next(b for b in exported["books"] if b["id"] == sell_blank["id"])
+        assert exported_blank["sell_reason"] == "太旧了或破损"
+
+        # 9. Delete sell_reason option preserves existing books' sell_reason
+        broken_opt = next(item for item in exported["options"]["sell_reasons"] if item["name"] == "太旧了或破损")
+        assert client.delete(f"/api/options/{broken_opt['id']}").status_code == 204
+        assert client.get(f"/api/books/{sell_blank['id']}").json()["sell_reason"] == "太旧了或破损"
+
+        # 10. Enrich unresolved rejects non-null sell_reason when status != read_sell,
+        # and accepts it when status == read_sell
+        unres = client.post(
+            "/api/unresolved",
+            json={"isbn": "9787121380471", "title": "占位待补", "add_to_library": False},
+        ).json()["item"]
+        assert client.post(
+            f"/api/unresolved/{unres['id']}/enrich",
+            json={"title": "补全书", "status": "unread", "sell_reason": "未读完，质量差"},
+        ).status_code == 400
+        enr_ok = client.post(
+            f"/api/unresolved/{unres['id']}/enrich",
+            json={"title": "补全书", "status": "read_sell", "sell_reason": "未读完，质量差"},
+        )
+        assert enr_ok.status_code == 200
+        assert enr_ok.json()["book"]["status"] == "read_sell"
+        assert enr_ok.json()["book"]["sell_reason"] == "未读完，质量差"
