@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Protocol
 
-from .models import normalize_tags
+from .models import RESERVED_OPTION_NAMES, UNASSIGNED_FILTER, normalize_tags
 
 
 class _CoverRemover(Protocol):
@@ -15,6 +15,7 @@ class _CoverRemover(Protocol):
 
 
 _UNSET: Any = object()
+_OPTION_CATEGORIES = frozenset({"shelf", "owner"})
 
 
 class DuplicateIsbnError(Exception):
@@ -24,6 +25,15 @@ class DuplicateIsbnError(Exception):
         super().__init__(f"ISBN {isbn} already exists")
         self.isbn = isbn
         self.existing_book = existing_book
+
+
+class DuplicateOptionError(Exception):
+    """Raised when SQLite UNIQUE(category, name) constraint rejects a duplicate option."""
+
+    def __init__(self, category: str, name: str) -> None:
+        super().__init__(f"Option ({category}, {name}) already exists")
+        self.category = category
+        self.name = name
 
 
 _MUTABLE_COLUMNS = frozenset(
@@ -41,6 +51,7 @@ _MUTABLE_COLUMNS = frozenset(
         "douban_url",
         "status",
         "shelf",
+        "owner",
         "note",
         "tags",
     }
@@ -64,6 +75,7 @@ _ENRICH_COLUMNS = frozenset(
         "source",
         "status",
         "shelf",
+        "owner",
         "tags",
     }
 )
@@ -72,6 +84,7 @@ _UNRESOLVED_MUTABLE_COLUMNS = frozenset(
     {
         "title",
         "shelf",
+        "owner",
         "note",
         "status",
         "book_id",
@@ -169,6 +182,7 @@ class BookRepository:
                     cover_file TEXT,
                     status TEXT NOT NULL DEFAULT 'unread',
                     shelf TEXT,
+                    owner TEXT,
                     note TEXT,
                     tags TEXT NOT NULL DEFAULT '[]',
                     source TEXT NOT NULL DEFAULT 'manual',
@@ -185,6 +199,7 @@ class BookRepository:
                     isbn10 TEXT,
                     title TEXT,
                     shelf TEXT,
+                    owner TEXT,
                     note TEXT,
                     provider_errors TEXT NOT NULL DEFAULT '[]',
                     attempts INTEGER NOT NULL DEFAULT 1,
@@ -196,17 +211,91 @@ class BookRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_unresolved_status_updated
                     ON unresolved_isbns (status, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS library_options (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL CHECK(category IN ('shelf', 'owner')),
+                    name TEXT NOT NULL,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(category, name)
+                );
+                CREATE INDEX IF NOT EXISTS idx_library_options_category
+                    ON library_options (category, sort_order ASC, id ASC);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_library_options_single_default
+                    ON library_options (category) WHERE is_default = 1;
+
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
-            cols = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(books)").fetchall()
-            }
-            if "tags" not in cols:
+            try:
+                cols = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(books)").fetchall()
+                }
+                if "tags" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE books ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"
+                    )
+                if "owner" not in cols:
+                    self._conn.execute("ALTER TABLE books ADD COLUMN owner TEXT")
+
+                unresolved_cols = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(unresolved_isbns)").fetchall()
+                }
+                if "owner" not in unresolved_cols:
+                    self._conn.execute("ALTER TABLE unresolved_isbns ADD COLUMN owner TEXT")
+
                 self._conn.execute(
-                    "ALTER TABLE books ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"
+                    "CREATE INDEX IF NOT EXISTS idx_books_shelf ON books (shelf)"
                 )
-            self._conn.commit()
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_books_owner ON books (owner)"
+                )
+
+                seeded_row = self._conn.execute(
+                    "SELECT value FROM app_meta WHERE key = 'options_seeded_v1'"
+                ).fetchone()
+                if seeded_row is None:
+                    now = _now_ms()
+                    for category in ("shelf", "owner"):
+                        values: set[str] = set()
+                        for table in ("books", "unresolved_isbns"):
+                            self._conn.execute(
+                                f"UPDATE {table} SET {category} = TRIM({category}) "
+                                f"WHERE {category} IS NOT NULL AND TRIM({category}) != '' "
+                                f"AND {category} != TRIM({category})"
+                            )
+                            rows = self._conn.execute(
+                                f"SELECT DISTINCT {category} AS val FROM {table} "
+                                f"WHERE {category} IS NOT NULL AND TRIM({category}) != ''"
+                            ).fetchall()
+                            for row in rows:
+                                val = row["val"]
+                                if val and val not in RESERVED_OPTION_NAMES:
+                                    values.add(val)
+                        for idx, name in enumerate(sorted(values)):
+                            self._conn.execute(
+                                """
+                                INSERT OR IGNORE INTO library_options (
+                                    category, name, is_default, sort_order, created_at, updated_at
+                                ) VALUES (?, ?, 0, ?, ?, ?)
+                                """,
+                                (category, name, idx, now, now),
+                            )
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('options_seeded_v1', '1')"
+                    )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
 
     def close(self) -> None:
         with self._lock:
@@ -217,6 +306,7 @@ class BookRepository:
         q: str | None = None,
         status: str | None = None,
         shelf: str | None = None,
+        owner: str | None = None,
         tag: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
@@ -226,17 +316,29 @@ class BookRepository:
             like = f"%{q.strip()}%"
             clauses.append(
                 "(title LIKE ? OR author LIKE ? OR publisher LIKE ? OR isbn LIKE ? "
-                "OR shelf LIKE ? OR note LIKE ? OR tags LIKE ?)"
+                "OR shelf LIKE ? OR owner LIKE ? OR note LIKE ? OR tags LIKE ?)"
             )
-            params.extend([like, like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like, like])
 
         if status and status.strip():
             clauses.append("status = ?")
             params.append(status.strip())
 
         if shelf and shelf.strip():
-            clauses.append("shelf = ?")
-            params.append(shelf.strip())
+            cleaned_shelf = shelf.strip()
+            if cleaned_shelf == UNASSIGNED_FILTER:
+                clauses.append("(shelf IS NULL OR TRIM(shelf) = '')")
+            else:
+                clauses.append("shelf = ?")
+                params.append(cleaned_shelf)
+
+        if owner and owner.strip():
+            cleaned_owner = owner.strip()
+            if cleaned_owner == UNASSIGNED_FILTER:
+                clauses.append("(owner IS NULL OR TRIM(owner) = '')")
+            else:
+                clauses.append("owner = ?")
+                params.append(cleaned_owner)
 
         if tag and tag.strip():
             clauses.append(
@@ -285,6 +387,7 @@ class BookRepository:
             "cover_file": data.get("cover_file"),
             "status": data.get("status") or "unread",
             "shelf": data.get("shelf"),
+            "owner": data.get("owner"),
             "note": data.get("note"),
             "tags": _dump_tags(data.get("tags")),
             "source": data.get("source") or "manual",
@@ -346,11 +449,21 @@ class BookRepository:
                         f"UPDATE books SET {set_sql} WHERE id = ?",
                         params,
                     )
+                    unres_sync: dict[str, Any] = {}
                     new_title = updates.get("title")
                     if isinstance(new_title, str) and new_title.strip():
+                        unres_sync["title"] = new_title.strip()
+                    if "shelf" in updates:
+                        unres_sync["shelf"] = updates["shelf"]
+                    if "owner" in updates:
+                        unres_sync["owner"] = updates["owner"]
+                    if unres_sync:
+                        unres_sync["updated_at"] = now
+                        unres_set_sql = ", ".join(f"{col} = ?" for col in unres_sync)
+                        unres_params = list(unres_sync.values()) + [book_id]
                         self._conn.execute(
-                            "UPDATE unresolved_isbns SET title = ?, updated_at = ? WHERE book_id = ?",
-                            (new_title.strip(), now, book_id),
+                            f"UPDATE unresolved_isbns SET {unres_set_sql} WHERE book_id = ?",
+                            unres_params,
                         )
                     self._conn.commit()
                 except BaseException:
@@ -380,9 +493,9 @@ class BookRepository:
             elif key == "source":
                 cleaned_source = (str(value).strip() if value is not None else "") or "manual"
                 updates["source"] = cleaned_source
-            elif key == "shelf":
-                # Explicitly provided shelf (including None when user clears it) updates the column.
-                updates["shelf"] = value
+            elif key in {"shelf", "owner"}:
+                # Explicitly provided shelf/owner (including None when user clears it) updates the column.
+                updates[key] = value
             elif value is not None:
                 updates[key] = value
         if cover_file is not None:
@@ -416,15 +529,25 @@ class BookRepository:
                         f"UPDATE books SET {set_sql} WHERE id = ?",
                         params,
                     )
+                    unres_sync: dict[str, Any] = {}
                     new_title = updates.get("title")
                     if (
                         isinstance(new_title, str)
                         and new_title.strip()
                         and new_title.strip() != existing_dict.get("title")
                     ):
+                        unres_sync["title"] = new_title.strip()
+                    if "shelf" in updates:
+                        unres_sync["shelf"] = updates["shelf"]
+                    if "owner" in updates:
+                        unres_sync["owner"] = updates["owner"]
+                    if unres_sync:
+                        unres_sync["updated_at"] = now
+                        unres_set_sql = ", ".join(f"{col} = ?" for col in unres_sync)
+                        unres_params = list(unres_sync.values()) + [book_id]
                         self._conn.execute(
-                            "UPDATE unresolved_isbns SET title = ?, updated_at = ? WHERE book_id = ?",
-                            (new_title.strip(), now, book_id),
+                            f"UPDATE unresolved_isbns SET {unres_set_sql} WHERE book_id = ?",
+                            unres_params,
                         )
                     self._conn.commit()
                 except BaseException:
@@ -489,12 +612,358 @@ class BookRepository:
                 raise
         return _row_to_dict(row)
 
-    def list_shelves(self) -> list[str]:
+    def batch_update_books(
+        self,
+        book_ids: list[int],
+        *,
+        shelf: Any = _UNSET,
+        owner: Any = _UNSET,
+    ) -> int:
+        unique_ids = list(dict.fromkeys(int(bid) for bid in book_ids))
+        updates: dict[str, Any] = {}
+        if shelf is not _UNSET:
+            updates["shelf"] = shelf
+        if owner is not _UNSET:
+            updates["owner"] = owner
+        if not unique_ids or not updates:
+            return 0
+
+        now = _now_ms()
+        updates["updated_at"] = now
+        set_sql = ", ".join(f"{col} = ?" for col in updates)
+        update_values = list(updates.values())
+        chunk_size = 400
+        updated_count = 0
+
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT shelf FROM books WHERE shelf IS NOT NULL AND shelf != '' ORDER BY shelf ASC"
+            try:
+                for start in range(0, len(unique_ids), chunk_size):
+                    chunk = unique_ids[start : start + chunk_size]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    cur = self._conn.execute(
+                        f"UPDATE books SET {set_sql} WHERE id IN ({placeholders})",
+                        update_values + chunk,
+                    )
+                    updated_count += cur.rowcount
+                    self._conn.execute(
+                        f"UPDATE unresolved_isbns SET {set_sql} WHERE book_id IN ({placeholders})",
+                        update_values + chunk,
+                    )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return updated_count
+
+    def _list_distinct_values(self, category: str) -> list[str]:
+        if category not in _OPTION_CATEGORIES:
+            raise ValueError(f"Unsupported option category: {category}")
+        with self._lock:
+            configured = self._conn.execute(
+                """
+                SELECT name FROM library_options
+                WHERE category = ?
+                ORDER BY sort_order ASC, id ASC
+                """,
+                (category,),
             ).fetchall()
-        return [row["shelf"] for row in rows]
+            in_books = self._conn.execute(
+                f"SELECT DISTINCT {category} AS val FROM books "
+                f"WHERE {category} IS NOT NULL AND TRIM({category}) != '' "
+                f"ORDER BY {category} ASC"
+            ).fetchall()
+        result: list[str] = []
+        seen: set[str] = set()
+        for row in configured:
+            name = row["name"]
+            if name and name not in seen:
+                seen.add(name)
+                result.append(name)
+        for row in in_books:
+            val = row["val"]
+            if val and val not in seen:
+                seen.add(val)
+                result.append(val)
+        return result
+
+    def list_shelves(self) -> list[str]:
+        return self._list_distinct_values("shelf")
+
+    def list_owners(self) -> list[str]:
+        return self._list_distinct_values("owner")
+
+    def _option_book_counts_locked(self, category: str) -> dict[str, int]:
+        if category not in _OPTION_CATEGORIES:
+            raise ValueError(f"Unsupported option category: {category}")
+        rows = self._conn.execute(
+            f"SELECT {category} AS val, COUNT(*) AS cnt FROM books "
+            f"WHERE {category} IS NOT NULL AND TRIM({category}) != '' "
+            f"GROUP BY {category}"
+        ).fetchall()
+        return {row["val"]: int(row["cnt"]) for row in rows}
+
+    def _option_row_to_dict(
+        self,
+        row: sqlite3.Row,
+        counts: dict[str, int],
+    ) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "category": row["category"],
+            "name": row["name"],
+            "is_default": bool(row["is_default"]),
+            "sort_order": int(row["sort_order"] or 0),
+            "book_count": counts.get(row["name"], 0),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _list_options_locked(self, category: str | None = None) -> list[dict[str, Any]]:
+        if category is not None and category not in _OPTION_CATEGORIES:
+            raise ValueError(f"Unsupported option category: {category}")
+        if category is not None:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM library_options
+                WHERE category = ?
+                ORDER BY sort_order ASC, id ASC
+                """,
+                (category,),
+            ).fetchall()
+            counts_map = {category: self._option_book_counts_locked(category)}
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM library_options
+                ORDER BY category ASC, sort_order ASC, id ASC
+                """
+            ).fetchall()
+            counts_map = {
+                "shelf": self._option_book_counts_locked("shelf"),
+                "owner": self._option_book_counts_locked("owner"),
+            }
+        return [self._option_row_to_dict(row, counts_map[row["category"]]) for row in rows]
+
+    def _get_default_option_locked(self, category: str) -> str | None:
+        if category not in _OPTION_CATEGORIES:
+            raise ValueError(f"Unsupported option category: {category}")
+        row = self._conn.execute(
+            "SELECT name FROM library_options WHERE category = ? AND is_default = 1 LIMIT 1",
+            (category,),
+        ).fetchone()
+        return row["name"] if row is not None else None
+
+    def _get_defaults_locked(self) -> dict[str, str | None]:
+        rows = self._conn.execute(
+            "SELECT category, name FROM library_options WHERE is_default = 1"
+        ).fetchall()
+        defaults: dict[str, str | None] = {"shelf": None, "owner": None}
+        for row in rows:
+            defaults[row["category"]] = row["name"]
+        return defaults
+
+    def _unassigned_counts_locked(self) -> dict[str, int]:
+        shelf_row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM books WHERE shelf IS NULL OR TRIM(shelf) = ''"
+        ).fetchone()
+        owner_row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM books WHERE owner IS NULL OR TRIM(owner) = ''"
+        ).fetchone()
+        return {
+            "shelf": int(shelf_row["cnt"]),
+            "owner": int(owner_row["cnt"]),
+        }
+
+    def list_options(self, category: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._list_options_locked(category)
+
+    def get_options_summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "shelves": self._list_options_locked("shelf"),
+                "owners": self._list_options_locked("owner"),
+                "defaults": self._get_defaults_locked(),
+                "unassigned_counts": self._unassigned_counts_locked(),
+            }
+
+    def export_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            book_rows = self._conn.execute(
+                "SELECT * FROM books ORDER BY added_at DESC, id DESC"
+            ).fetchall()
+            unresolved_rows = self._conn.execute(
+                f"{_UNRESOLVED_SELECT_SQL} ORDER BY u.updated_at DESC, u.id DESC"
+            ).fetchall()
+            shelves = self._list_options_locked("shelf")
+            owners = self._list_options_locked("owner")
+        return {
+            "books": [_row_to_dict(row) for row in book_rows],
+            "unresolved": [_unresolved_row_to_dict(row) for row in unresolved_rows],
+            "shelves": shelves,
+            "owners": owners,
+        }
+
+    def get_option_by_id(self, option_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM library_options WHERE id = ?",
+                (option_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            counts = self._option_book_counts_locked(row["category"])
+        return self._option_row_to_dict(row, counts)
+
+    def get_default_option(self, category: str) -> str | None:
+        with self._lock:
+            return self._get_default_option_locked(category)
+
+    def get_defaults(self) -> dict[str, str | None]:
+        with self._lock:
+            return self._get_defaults_locked()
+
+    def unassigned_counts(self) -> dict[str, int]:
+        with self._lock:
+            return self._unassigned_counts_locked()
+
+    def create_option(
+        self,
+        category: str,
+        name: str,
+        is_default: bool = False,
+    ) -> dict[str, Any]:
+        if category not in _OPTION_CATEGORIES:
+            raise ValueError(f"Unsupported option category: {category}")
+        now = _now_ms()
+        with self._lock:
+            try:
+                max_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM library_options WHERE category = ?",
+                    (category,),
+                ).fetchone()
+                next_order = int(max_row["max_order"]) + 1
+                if is_default:
+                    self._conn.execute(
+                        "UPDATE library_options SET is_default = 0, updated_at = ? "
+                        "WHERE category = ? AND is_default = 1",
+                        (now, category),
+                    )
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO library_options (
+                        category, name, is_default, sort_order, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (category, name, 1 if is_default else 0, next_order, now, now),
+                )
+                self._conn.commit()
+                option_id = cur.lastrowid
+            except sqlite3.IntegrityError as exc:
+                self._conn.rollback()
+                if "UNIQUE constraint failed" in str(exc):
+                    raise DuplicateOptionError(category, name) from exc
+                raise
+            except BaseException:
+                self._conn.rollback()
+                raise
+            row = self._conn.execute(
+                "SELECT * FROM library_options WHERE id = ?",
+                (option_id,),
+            ).fetchone()
+            counts = self._option_book_counts_locked(category)
+        return self._option_row_to_dict(row, counts)
+
+    def update_option(
+        self,
+        option_id: int,
+        *,
+        name: Any = _UNSET,
+        is_default: Any = _UNSET,
+        sync_books: bool = True,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM library_options WHERE id = ?",
+                (option_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+
+            category = existing["category"]
+            old_name = existing["name"]
+            now = _now_ms()
+            rename_target: str | None = None
+            has_changes = False
+
+            try:
+                if name is not _UNSET and name != old_name:
+                    self._conn.execute(
+                        "UPDATE library_options SET name = ?, updated_at = ? WHERE id = ?",
+                        (name, now, option_id),
+                    )
+                    rename_target = name
+                    has_changes = True
+
+                if is_default is not _UNSET:
+                    flag = 1 if is_default else 0
+                    if flag != int(existing["is_default"]):
+                        if flag == 1:
+                            self._conn.execute(
+                                "UPDATE library_options SET is_default = 0, updated_at = ? "
+                                "WHERE category = ? AND is_default = 1 AND id != ?",
+                                (now, category, option_id),
+                            )
+                        self._conn.execute(
+                            "UPDATE library_options SET is_default = ?, updated_at = ? WHERE id = ?",
+                            (flag, now, option_id),
+                        )
+                        has_changes = True
+
+                if rename_target is not None and sync_books:
+                    self._conn.execute(
+                        f"UPDATE books SET {category} = ?, updated_at = ? WHERE {category} = ?",
+                        (rename_target, now, old_name),
+                    )
+                    self._conn.execute(
+                        f"UPDATE unresolved_isbns SET {category} = ?, updated_at = ? WHERE {category} = ?",
+                        (rename_target, now, old_name),
+                    )
+
+                if has_changes:
+                    self._conn.commit()
+            except sqlite3.IntegrityError as exc:
+                self._conn.rollback()
+                if "UNIQUE constraint failed" in str(exc) and name is not _UNSET:
+                    raise DuplicateOptionError(category, str(name)) from exc
+                raise
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+            row = self._conn.execute(
+                "SELECT * FROM library_options WHERE id = ?",
+                (option_id,),
+            ).fetchone()
+            counts = self._option_book_counts_locked(category)
+        return self._option_row_to_dict(row, counts)
+
+    def delete_option(self, option_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM library_options WHERE id = ?",
+                (option_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            counts = self._option_book_counts_locked(row["category"])
+            try:
+                self._conn.execute("DELETE FROM library_options WHERE id = ?", (option_id,))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return self._option_row_to_dict(row, counts)
 
     def list_tags(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -525,6 +994,7 @@ class BookRepository:
         isbn10: str | None = None,
         title: str | None = None,
         shelf: str | None = None,
+        owner: str | None = None,
         note: str | None = None,
         provider_errors: list[str] | None = None,
         book_id: int | None = None,
@@ -542,10 +1012,10 @@ class BookRepository:
                     self._conn.execute(
                         """
                         INSERT INTO unresolved_isbns (
-                            isbn, raw_isbn, isbn10, title, shelf, note,
+                            isbn, raw_isbn, isbn10, title, shelf, owner, note,
                             provider_errors, attempts, book_id, status,
                             created_at, updated_at, last_tried_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?, ?, ?)
                         """,
                         (
                             isbn,
@@ -553,6 +1023,7 @@ class BookRepository:
                             isbn10,
                             title,
                             shelf,
+                            owner,
                             note,
                             errors_json,
                             book_id,
@@ -576,6 +1047,8 @@ class BookRepository:
                         updates["title"] = title
                     if shelf is not None:
                         updates["shelf"] = shelf
+                    if owner is not None:
+                        updates["owner"] = owner
                     if note is not None:
                         updates["note"] = note
                     if book_id is not None:
@@ -614,9 +1087,9 @@ class BookRepository:
             like = f"%{q.strip()}%"
             clauses.append(
                 "(u.isbn LIKE ? OR u.raw_isbn LIKE ? OR u.isbn10 LIKE ? "
-                "OR u.title LIKE ? OR u.shelf LIKE ? OR u.note LIKE ? OR b.title LIKE ?)"
+                "OR u.title LIKE ? OR u.shelf LIKE ? OR u.owner LIKE ? OR u.note LIKE ? OR b.title LIKE ?)"
             )
-            params.extend([like, like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"{_UNRESOLVED_SELECT_SQL} {where_sql} ORDER BY u.updated_at DESC, u.id DESC"
@@ -647,17 +1120,23 @@ class BookRepository:
         raw_isbn: str | None = None,
         isbn10: str | None = None,
         title: str | None = None,
-        shelf: str | None = None,
+        shelf: Any = _UNSET,
+        owner: Any = _UNSET,
         note: str | None = None,
         status: str = "unread",
         provider_errors: list[str] | None = None,
         add_to_library: bool = False,
+        apply_defaults: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         now = _now_ms()
         cleaned_raw = (raw_isbn or isbn).strip() or isbn
         errors_json = _dump_errors(provider_errors) if provider_errors is not None else "[]"
         with self._lock:
             try:
+                existing = self._conn.execute(
+                    "SELECT * FROM unresolved_isbns WHERE isbn = ?",
+                    (isbn,),
+                ).fetchone()
                 book_row = self._conn.execute(
                     "SELECT * FROM books WHERE isbn = ?",
                     (isbn,),
@@ -667,45 +1146,70 @@ class BookRepository:
                     book_row is not None and (book_row["source"] or "manual") != "manual"
                 )
 
+                if shelf is not _UNSET:
+                    effective_shelf = shelf
+                elif existing is not None:
+                    effective_shelf = existing["shelf"]
+                elif apply_defaults:
+                    effective_shelf = self._get_default_option_locked("shelf")
+                else:
+                    effective_shelf = None
+
+                if owner is not _UNSET:
+                    effective_owner = owner
+                elif existing is not None:
+                    effective_owner = existing["owner"]
+                elif apply_defaults:
+                    effective_owner = self._get_default_option_locked("owner")
+                else:
+                    effective_owner = None
+
                 if add_to_library:
                     if book_row is None:
                         cur = self._conn.execute(
                             """
                             INSERT INTO books (
-                                isbn, title, status, shelf, note, tags, source, added_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, '[]', 'manual', ?, ?)
+                                isbn, title, status, shelf, owner, note, tags, source, added_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, '[]', 'manual', ?, ?)
                             """,
-                            (isbn, title, status, shelf, note, now, now),
+                            (isbn, title, status, effective_shelf, effective_owner, note, now, now),
                         )
                         book_id = cur.lastrowid
-                    elif not is_authoritative and title and title != book_row["title"]:
-                        self._conn.execute(
-                            "UPDATE books SET title = ?, updated_at = ? WHERE id = ?",
-                            (title, now, book_id),
-                        )
+                    elif not is_authoritative:
+                        book_sync: dict[str, Any] = {}
+                        if title and title != book_row["title"]:
+                            book_sync["title"] = title
+                        if shelf is not _UNSET:
+                            book_sync["shelf"] = shelf
+                        if owner is not _UNSET:
+                            book_sync["owner"] = owner
+                        if book_sync:
+                            book_sync["updated_at"] = now
+                            book_set_sql = ", ".join(f"{col} = ?" for col in book_sync)
+                            self._conn.execute(
+                                f"UPDATE books SET {book_set_sql} WHERE id = ?",
+                                list(book_sync.values()) + [book_id],
+                            )
 
                 target_status = "resolved" if is_authoritative else "pending"
                 effective_title = book_row["title"] if is_authoritative else title
 
-                existing = self._conn.execute(
-                    "SELECT * FROM unresolved_isbns WHERE isbn = ?",
-                    (isbn,),
-                ).fetchone()
                 if existing is None:
                     self._conn.execute(
                         """
                         INSERT INTO unresolved_isbns (
-                            isbn, raw_isbn, isbn10, title, shelf, note,
+                            isbn, raw_isbn, isbn10, title, shelf, owner, note,
                             provider_errors, attempts, book_id, status,
                             created_at, updated_at, last_tried_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                         """,
                         (
                             isbn,
                             cleaned_raw,
                             isbn10,
                             effective_title,
-                            shelf,
+                            effective_shelf,
+                            effective_owner,
                             note,
                             errors_json,
                             book_id,
@@ -725,8 +1229,10 @@ class BookRepository:
                         updates["last_tried_at"] = now
                         if provider_errors is not None:
                             updates["provider_errors"] = errors_json
-                        if shelf is not None:
+                        if shelf is not _UNSET:
                             updates["shelf"] = shelf
+                        if owner is not _UNSET:
+                            updates["owner"] = owner
                         if note is not None:
                             updates["note"] = note
                     if isbn10 is not None and not existing["isbn10"]:
@@ -801,20 +1307,23 @@ class BookRepository:
                             params,
                         )
                     final_title = updates.get("title") or existing_dict.get("title")
+                    final_shelf = updates["shelf"] if "shelf" in updates else existing_dict.get("shelf")
+                    final_owner = updates["owner"] if "owner" in updates else existing_dict.get("owner")
                 else:
                     raw_source = data.get("source")
                     cleaned_source = (str(raw_source).strip() if raw_source is not None else "") or "manual"
                     status_val = data.get("status") or default_status
                     shelf_val = data["shelf"] if "shelf" in data else item["shelf"]
+                    owner_val = data["owner"] if "owner" in data else item["owner"]
                     tags_json = _dump_tags(data.get("tags"))
                     cur = self._conn.execute(
                         """
                         INSERT INTO books (
                             isbn, title, subtitle, author, translator, publisher,
                             pub_date, pages, price, description, douban_rating,
-                            douban_url, cover_url, cover_file, status, shelf,
+                            douban_url, cover_url, cover_file, status, shelf, owner,
                             note, tags, source, added_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             isbn,
@@ -832,6 +1341,7 @@ class BookRepository:
                             data.get("cover_url"),
                             status_val,
                             shelf_val,
+                            owner_val,
                             item["note"],
                             tags_json,
                             cleaned_source,
@@ -841,6 +1351,8 @@ class BookRepository:
                     )
                     book_id = cur.lastrowid
                     final_title = data["title"]
+                    final_shelf = shelf_val
+                    final_owner = owner_val
 
                 self._conn.execute(
                     """
@@ -848,10 +1360,12 @@ class BookRepository:
                     SET status = 'resolved',
                         book_id = ?,
                         title = COALESCE(?, title),
+                        shelf = ?,
+                        owner = ?,
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (book_id, final_title, now, item_id),
+                    (book_id, final_title, final_shelf, final_owner, now, item_id),
                 )
                 self._conn.commit()
             except BaseException:
@@ -874,6 +1388,7 @@ class BookRepository:
         *,
         title: str,
         shelf: Any = _UNSET,
+        owner: Any = _UNSET,
         note: Any = _UNSET,
         status: str = "unread",
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -898,23 +1413,33 @@ class BookRepository:
 
                 if book_row is None:
                     book_shelf = item["shelf"] if shelf is _UNSET else shelf
+                    book_owner = item["owner"] if owner is _UNSET else owner
                     book_note = item["note"] if note is _UNSET else note
                     cur = self._conn.execute(
                         """
                         INSERT INTO books (
-                            isbn, title, status, shelf, note, tags, source, added_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, '[]', 'manual', ?, ?)
+                            isbn, title, status, shelf, owner, note, tags, source, added_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, '[]', 'manual', ?, ?)
                         """,
-                        (isbn, title, status, book_shelf, book_note, now, now),
+                        (isbn, title, status, book_shelf, book_owner, book_note, now, now),
                     )
                     book_id = cur.lastrowid
                     effective_title = title
                 elif not is_authoritative:
                     book_id = book_row["id"]
+                    book_sync: dict[str, Any] = {}
                     if title != book_row["title"]:
+                        book_sync["title"] = title
+                    if shelf is not _UNSET:
+                        book_sync["shelf"] = shelf
+                    if owner is not _UNSET:
+                        book_sync["owner"] = owner
+                    if book_sync:
+                        book_sync["updated_at"] = now
+                        book_set_sql = ", ".join(f"{col} = ?" for col in book_sync)
                         self._conn.execute(
-                            "UPDATE books SET title = ?, updated_at = ? WHERE id = ?",
-                            (title, now, book_id),
+                            f"UPDATE books SET {book_set_sql} WHERE id = ?",
+                            list(book_sync.values()) + [book_id],
                         )
                     effective_title = title
                 else:
@@ -931,6 +1456,8 @@ class BookRepository:
                 else:
                     if shelf is not _UNSET:
                         unres_updates["shelf"] = shelf
+                    if owner is not _UNSET:
+                        unres_updates["owner"] = owner
                     if note is not _UNSET:
                         unres_updates["note"] = note
 
@@ -1070,17 +1597,23 @@ class BookRepository:
                         f"UPDATE unresolved_isbns SET {set_sql} WHERE id = ?",
                         params,
                     )
-                    new_title = updates.get("title")
                     linked_book_id = updates.get("book_id", existing["book_id"])
-                    if (
-                        isinstance(new_title, str)
-                        and new_title.strip()
-                        and linked_book_id is not None
-                    ):
-                        self._conn.execute(
-                            "UPDATE books SET title = ?, updated_at = ? WHERE id = ?",
-                            (new_title.strip(), now, linked_book_id),
-                        )
+                    if linked_book_id is not None:
+                        book_sync: dict[str, Any] = {}
+                        new_title = updates.get("title")
+                        if isinstance(new_title, str) and new_title.strip():
+                            book_sync["title"] = new_title.strip()
+                        if "shelf" in updates:
+                            book_sync["shelf"] = updates["shelf"]
+                        if "owner" in updates:
+                            book_sync["owner"] = updates["owner"]
+                        if book_sync:
+                            book_sync["updated_at"] = now
+                            book_set_sql = ", ".join(f"{col} = ?" for col in book_sync)
+                            self._conn.execute(
+                                f"UPDATE books SET {book_set_sql} WHERE id = ?",
+                                list(book_sync.values()) + [linked_book_id],
+                            )
                     self._conn.commit()
                 except BaseException:
                     self._conn.rollback()

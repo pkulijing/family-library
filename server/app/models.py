@@ -15,6 +15,10 @@ class ReadingStatus(str, Enum):
 
 
 UnresolvedStatus = Literal["pending", "resolved"]
+OptionCategory = Literal["shelf", "owner"]
+UNASSIGNED_FILTER = "__none__"
+RESERVED_OPTION_NAMES = frozenset({UNASSIGNED_FILTER, "__keep__", "__clear__"})
+_MAX_OPTION_NAME_LEN = 60
 
 
 def normalize_tags(raw: list[str] | None) -> list[str]:
@@ -55,6 +59,24 @@ def _strip_optional(value: str | None) -> str | None:
     return stripped or None
 
 
+def _validate_option_name(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("名称不能为空")
+    if len(stripped) > _MAX_OPTION_NAME_LEN:
+        raise ValueError(f"名称长度不能超过 {_MAX_OPTION_NAME_LEN} 个字符")
+    if stripped in RESERVED_OPTION_NAMES:
+        raise ValueError("该名称为系统保留值，请换一个名称")
+    return stripped
+
+
+def _clean_book_option(value: str | None) -> str | None:
+    cleaned = _strip_optional(value)
+    if cleaned in RESERVED_OPTION_NAMES:
+        raise ValueError("无效的属性值")
+    return cleaned
+
+
 class BookCreate(BaseModel):
     isbn: str
     title: str
@@ -71,6 +93,7 @@ class BookCreate(BaseModel):
     cover_url: str | None = None
     status: ReadingStatus = ReadingStatus.unread
     shelf: str | None = None
+    owner: str | None = None
     note: str | None = None
     tags: list[str] = Field(default_factory=list)
     source: str = "manual"
@@ -88,6 +111,11 @@ class BookCreate(BaseModel):
             raise ValueError("书名不能为空")
         return stripped
 
+    @field_validator("shelf", "owner")
+    @classmethod
+    def clean_book_options(cls, value: str | None) -> str | None:
+        return _clean_book_option(value)
+
     @field_validator(
         "subtitle",
         "author",
@@ -99,7 +127,6 @@ class BookCreate(BaseModel):
         "description",
         "douban_url",
         "cover_url",
-        "shelf",
         "note",
         "source",
     )
@@ -122,6 +149,7 @@ class BookUpdate(BaseModel):
     douban_url: str | None = None
     status: ReadingStatus | None = None
     shelf: str | None = None
+    owner: str | None = None
     note: str | None = None
     tags: list[str] | None = None
 
@@ -142,6 +170,11 @@ class BookUpdate(BaseModel):
             raise ValueError("书名不能为空")
         return stripped
 
+    @field_validator("shelf", "owner")
+    @classmethod
+    def clean_book_options(cls, value: str | None) -> str | None:
+        return _clean_book_option(value)
+
     @field_validator(
         "subtitle",
         "author",
@@ -152,12 +185,83 @@ class BookUpdate(BaseModel):
         "price",
         "description",
         "douban_url",
-        "shelf",
         "note",
     )
     @classmethod
     def clean_optional(cls, value: str | None) -> str | None:
         return _strip_optional(value)
+
+
+class BookBatchUpdate(BaseModel):
+    book_ids: list[int] = Field(min_length=1)
+    shelf: str | None = None
+    owner: str | None = None
+
+    @field_validator("book_ids")
+    @classmethod
+    def validate_book_ids(cls, value: list[int]) -> list[int]:
+        deduped: list[int] = []
+        seen: set[int] = set()
+        for raw_id in value:
+            if raw_id <= 0:
+                raise ValueError("book_ids 必须为正整数")
+            if raw_id not in seen:
+                seen.add(raw_id)
+                deduped.append(raw_id)
+        if not deduped:
+            raise ValueError("请选择至少一本书")
+        return deduped
+
+    @field_validator("shelf", "owner")
+    @classmethod
+    def clean_book_options(cls, value: str | None) -> str | None:
+        return _clean_book_option(value)
+
+
+class BookBatchUpdateResponse(BaseModel):
+    updated: int
+
+
+class OptionCreate(BaseModel):
+    category: OptionCategory
+    name: str
+    is_default: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _validate_option_name(value)
+
+
+class OptionUpdate(BaseModel):
+    name: str | None = None
+    is_default: bool | None = None
+    sync_books: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_option_name(value)
+
+
+class OptionOut(BaseModel):
+    id: int
+    category: OptionCategory
+    name: str
+    is_default: bool = False
+    sort_order: int = 0
+    book_count: int = 0
+    created_at: int
+    updated_at: int
+
+
+class OptionsSummaryOut(BaseModel):
+    shelves: list[OptionOut] = Field(default_factory=list)
+    owners: list[OptionOut] = Field(default_factory=list)
+    defaults: dict[str, str | None] = Field(default_factory=dict)
+    unassigned_counts: dict[str, int] = Field(default_factory=dict)
 
 
 class BookOut(BaseModel):
@@ -178,6 +282,7 @@ class BookOut(BaseModel):
     cover_local_url: str | None = None
     status: ReadingStatus = ReadingStatus.unread
     shelf: str | None = None
+    owner: str | None = None
     note: str | None = None
     tags: list[str] = Field(default_factory=list)
     source: str
@@ -190,12 +295,18 @@ class UnresolvedIsbnCreate(BaseModel):
     raw_isbn: str | None = None
     title: str | None = None
     shelf: str | None = None
+    owner: str | None = None
     note: str | None = None
     status: ReadingStatus = ReadingStatus.unread
     provider_errors: list[str] | None = None
     add_to_library: bool = False
 
-    @field_validator("raw_isbn", "title", "shelf", "note")
+    @field_validator("shelf", "owner")
+    @classmethod
+    def clean_book_options(cls, value: str | None) -> str | None:
+        return _clean_book_option(value)
+
+    @field_validator("raw_isbn", "title", "note")
     @classmethod
     def clean_optional(cls, value: str | None) -> str | None:
         return _strip_optional(value)
@@ -204,10 +315,16 @@ class UnresolvedIsbnCreate(BaseModel):
 class UnresolvedIsbnUpdate(BaseModel):
     title: str | None = None
     shelf: str | None = None
+    owner: str | None = None
     note: str | None = None
     status: UnresolvedStatus | None = None
 
-    @field_validator("title", "shelf", "note")
+    @field_validator("shelf", "owner")
+    @classmethod
+    def clean_book_options(cls, value: str | None) -> str | None:
+        return _clean_book_option(value)
+
+    @field_validator("title", "note")
     @classmethod
     def clean_optional(cls, value: str | None) -> str | None:
         return _strip_optional(value)
@@ -216,6 +333,7 @@ class UnresolvedIsbnUpdate(BaseModel):
 class UnresolvedAttachBookRequest(BaseModel):
     title: str
     shelf: str | None = None
+    owner: str | None = None
     note: str | None = None
     status: ReadingStatus = ReadingStatus.unread
 
@@ -227,7 +345,12 @@ class UnresolvedAttachBookRequest(BaseModel):
             raise ValueError("书名不能为空")
         return stripped
 
-    @field_validator("shelf", "note")
+    @field_validator("shelf", "owner")
+    @classmethod
+    def clean_book_options(cls, value: str | None) -> str | None:
+        return _clean_book_option(value)
+
+    @field_validator("note")
     @classmethod
     def clean_optional(cls, value: str | None) -> str | None:
         return _strip_optional(value)
@@ -240,6 +363,7 @@ class UnresolvedIsbnOut(BaseModel):
     isbn10: str | None = None
     title: str | None = None
     shelf: str | None = None
+    owner: str | None = None
     note: str | None = None
     provider_errors: list[str] = Field(default_factory=list)
     attempts: int = 1
@@ -282,6 +406,7 @@ class UnresolvedEnrichRequest(BaseModel):
     source: str = "manual"
     status: ReadingStatus = ReadingStatus.unread
     shelf: str | None = None
+    owner: str | None = None
 
     @field_validator("tags")
     @classmethod
@@ -304,6 +429,11 @@ class UnresolvedEnrichRequest(BaseModel):
         stripped = str(value).strip()
         return stripped or "manual"
 
+    @field_validator("shelf", "owner")
+    @classmethod
+    def clean_book_options(cls, value: str | None) -> str | None:
+        return _clean_book_option(value)
+
     @field_validator(
         "subtitle",
         "author",
@@ -315,7 +445,6 @@ class UnresolvedEnrichRequest(BaseModel):
         "description",
         "douban_url",
         "cover_url",
-        "shelf",
     )
     @classmethod
     def clean_optional(cls, value: str | None) -> str | None:
@@ -333,6 +462,19 @@ class LookupResponse(BaseModel):
     provider_errors: list[str] = Field(default_factory=list)
 
 
+def row_to_option_out(row: dict) -> OptionOut:
+    return OptionOut(
+        id=row["id"],
+        category=row["category"],
+        name=row["name"],
+        is_default=bool(row.get("is_default")),
+        sort_order=int(row.get("sort_order") or 0),
+        book_count=int(row.get("book_count") or 0),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
 def row_to_unresolved_out(row: dict) -> UnresolvedIsbnOut:
     status_raw = row.get("status")
     status: UnresolvedStatus = "resolved" if status_raw == "resolved" else "pending"
@@ -343,6 +485,7 @@ def row_to_unresolved_out(row: dict) -> UnresolvedIsbnOut:
         isbn10=row.get("isbn10"),
         title=row.get("title"),
         shelf=row.get("shelf"),
+        owner=row.get("owner"),
         note=row.get("note"),
         provider_errors=[str(e) for e in (row.get("provider_errors") or [])],
         attempts=int(row.get("attempts") or 1),
@@ -376,6 +519,7 @@ def row_to_book_out(row: dict) -> BookOut:
         cover_local_url=f"/covers/{cover_file}" if cover_file else None,
         status=ReadingStatus(row.get("status") or "unread"),
         shelf=row.get("shelf"),
+        owner=row.get("owner"),
         note=row.get("note"),
         tags=list(row.get("tags") or []),
         source=row.get("source") or "manual",

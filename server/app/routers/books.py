@@ -5,14 +5,17 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
-from ..db import DuplicateIsbnError
+from ..db import _UNSET, DuplicateIsbnError
 from ..isbn import InvalidIsbnError, canonicalize_isbn
 from ..models import (
+    BookBatchUpdate,
+    BookBatchUpdateResponse,
     BookCreate,
     BookOut,
     BookUpdate,
     ReadingStatus,
     row_to_book_out,
+    row_to_option_out,
     row_to_unresolved_out,
 )
 
@@ -25,6 +28,7 @@ def list_books(
     q: str | None = Query(default=None),
     status: ReadingStatus | None = Query(default=None),
     shelf: str | None = Query(default=None),
+    owner: str | None = Query(default=None),
     tag: str | None = Query(default=None),
 ) -> dict:
     repo = request.app.state.repo
@@ -32,6 +36,7 @@ def list_books(
         q=q,
         status=status.value if status is not None else None,
         shelf=shelf,
+        owner=owner,
         tag=tag,
     )
     items = [row_to_book_out(row) for row in rows]
@@ -39,6 +44,7 @@ def list_books(
         "items": items,
         "total": len(items),
         "shelves": repo.list_shelves(),
+        "owners": repo.list_owners(),
         "tags": repo.list_tags(),
         "stats": repo.stats(),
     }
@@ -54,7 +60,12 @@ async def create_book(payload: BookCreate, request: Request) -> BookOut | JSONRe
     repo = request.app.state.repo
     cover_store = request.app.state.cover_store
 
+    sent = payload.model_dump(exclude_unset=True)
     record = payload.model_dump()
+    if "shelf" not in sent:
+        record["shelf"] = repo.get_default_option("shelf")
+    if "owner" not in sent:
+        record["owner"] = repo.get_default_option("owner")
     record["isbn"] = isbn
     record["status"] = payload.status.value
     record["source"] = payload.source or "manual"
@@ -95,6 +106,23 @@ async def create_book(payload: BookCreate, request: Request) -> BookOut | JSONRe
     return row_to_book_out(created)
 
 
+@router.patch("/books/batch", response_model=BookBatchUpdateResponse)
+def batch_update_books(
+    payload: BookBatchUpdate,
+    request: Request,
+) -> BookBatchUpdateResponse:
+    sent = payload.model_dump(exclude_unset=True)
+    if "shelf" not in sent and "owner" not in sent:
+        raise HTTPException(status_code=400, detail="请至少选择一项要修改的属性")
+
+    updated = request.app.state.repo.batch_update_books(
+        payload.book_ids,
+        shelf=sent["shelf"] if "shelf" in sent else _UNSET,
+        owner=sent["owner"] if "owner" in sent else _UNSET,
+    )
+    return BookBatchUpdateResponse(updated=updated)
+
+
 @router.get("/books/{book_id}", response_model=BookOut)
 def get_book(book_id: int, request: Request) -> BookOut:
     row = request.app.state.repo.get_by_id(book_id)
@@ -128,15 +156,20 @@ def delete_book(book_id: int, request: Request) -> Response:
 
 @router.get("/export")
 def export_books(request: Request) -> JSONResponse:
-    rows = request.app.state.repo.list_books()
-    books = [row_to_book_out(row).model_dump() for row in rows]
-    unresolved_rows = request.app.state.repo.list_unresolved(status="all")
-    unresolved = [row_to_unresolved_out(row).model_dump() for row in unresolved_rows]
+    snapshot = request.app.state.repo.export_snapshot()
+    books = [row_to_book_out(row).model_dump() for row in snapshot["books"]]
+    unresolved = [row_to_unresolved_out(row).model_dump() for row in snapshot["unresolved"]]
+    shelves = [row_to_option_out(row).model_dump() for row in snapshot["shelves"]]
+    owners = [row_to_option_out(row).model_dump() for row in snapshot["owners"]]
     payload = {
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "count": len(books),
         "books": books,
         "unresolved": unresolved,
+        "options": {
+            "shelves": shelves,
+            "owners": owners,
+        },
     }
     return JSONResponse(
         content=payload,

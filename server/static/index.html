@@ -20,6 +20,7 @@
         <button type="button" class="nav-btn is-active" data-tab="scan">扫码录入</button>
         <button type="button" class="nav-btn" data-tab="shelf">我的书库 <span class="count-pill" id="header-count">0</span></button>
         <button type="button" class="nav-btn" data-tab="pending">待补全 <span class="count-pill" id="header-pending-count">0</span></button>
+        <button type="button" class="nav-btn" data-tab="settings">书架与主人</button>
       </nav>
     </div>
   </header>
@@ -63,6 +64,8 @@
           </label>
         </div>
 
+        <div id="scan-defaults-bar" class="scan-defaults-bar"></div>
+
         <form id="manual-isbn-form" class="isbn-form" novalidate>
           <label for="isbn-input" class="sr-only">输入 ISBN 号</label>
           <input
@@ -92,13 +95,19 @@
             <h1>我的书库</h1>
             <p class="subtitle">共 <strong id="shelf-total">0</strong> 本藏书</p>
           </div>
-          <a id="btn-export" class="btn btn-secondary" href="/api/export" download="family-library-export.json">导出 JSON</a>
+          <div class="toolbar-actions">
+            <button type="button" id="btn-toggle-batch" class="btn btn-secondary">批量修改</button>
+            <a id="btn-export" class="btn btn-secondary" href="/api/export" download="family-library-export.json">导出 JSON</a>
+          </div>
         </div>
 
         <div class="search-filter-row">
-          <input id="search-input" type="search" placeholder="搜索书名、作者、出版社、ISBN、标签或书架...">
+          <input id="search-input" type="search" placeholder="搜索书名、作者、出版社、ISBN、标签、书架或主人...">
           <select id="shelf-filter" aria-label="按书架筛选">
             <option value="">全部书架</option>
+          </select>
+          <select id="owner-filter" aria-label="按主人筛选">
+            <option value="">全部主人</option>
           </select>
           <select id="tag-filter" aria-label="按标签筛选">
             <option value="">全部标签</option>
@@ -112,6 +121,36 @@
           <button type="button" class="chip" data-status="read_keep">读过收藏</button>
           <button type="button" class="chip" data-status="read_sell">读过待出</button>
           <button type="button" class="chip" data-status="collect">收藏不读</button>
+        </div>
+      </div>
+
+      <div id="batch-bar" class="batch-bar is-hidden" aria-label="批量修改工具栏">
+        <div class="batch-bar-top">
+          <div class="batch-summary">
+            <strong id="batch-count-label">已选 0 本</strong>
+            <span id="batch-hint" class="batch-hint"></span>
+          </div>
+          <div class="batch-selection-actions">
+            <button type="button" id="btn-batch-select-all" class="btn btn-secondary btn-sm">全选当前列表</button>
+            <button type="button" id="btn-batch-invert" class="btn btn-secondary btn-sm">反选</button>
+            <button type="button" id="btn-batch-clear" class="btn btn-ghost btn-sm">取消全选</button>
+            <button type="button" id="btn-batch-exit" class="btn btn-ghost btn-sm">退出批量</button>
+          </div>
+        </div>
+        <div class="batch-bar-controls">
+          <label class="batch-field">
+            <span>书架</span>
+            <select id="batch-shelf-select" aria-label="批量设置书架">
+              <option value="__keep__">保持不变</option>
+            </select>
+          </label>
+          <label class="batch-field">
+            <span>主人</span>
+            <select id="batch-owner-select" aria-label="批量设置主人">
+              <option value="__keep__">保持不变</option>
+            </select>
+          </label>
+          <button type="button" id="btn-batch-apply" class="btn btn-primary" disabled>应用修改</button>
         </div>
       </div>
 
@@ -155,6 +194,53 @@
         <p class="subtitle">当扫码或输入的 ISBN 暂未查到书目时，会记录在这里方便后续补全</p>
       </div>
     </section>
+
+    <!-- 书架与主人管理 Tab -->
+    <section id="tab-settings" class="tab-panel" aria-label="书架与主人管理">
+      <div class="shelf-toolbar">
+        <div class="shelf-header-row">
+          <div>
+            <h1>书架与主人管理</h1>
+            <p class="subtitle">预设可选的书架位置与主人 / 购买人，并指定新书录入时的默认值</p>
+          </div>
+        </div>
+        <div id="settings-unassigned-bar" class="unassigned-banner is-hidden"></div>
+      </div>
+
+      <div class="settings-grid">
+        <div class="settings-card">
+          <div class="settings-card-head">
+            <div>
+              <h2>书架选项</h2>
+              <p class="subtitle">管理家中书柜与书架分区</p>
+            </div>
+            <span id="settings-shelf-default-badge" class="badge badge-muted">未设默认</span>
+          </div>
+          <form id="add-shelf-form" class="option-add-form" novalidate>
+            <label for="new-shelf-input" class="sr-only">新增书架选项</label>
+            <input id="new-shelf-input" type="text" maxlength="60" placeholder="例如：客厅书柜-3层">
+            <button type="submit" class="btn btn-primary">添加</button>
+          </form>
+          <div id="settings-shelf-list" class="option-list"></div>
+        </div>
+
+        <div class="settings-card">
+          <div class="settings-card-head">
+            <div>
+              <h2>主人 / 购买人选项</h2>
+              <p class="subtitle">管理书籍归属或购买人</p>
+            </div>
+            <span id="settings-owner-default-badge" class="badge badge-muted">未设默认</span>
+          </div>
+          <form id="add-owner-form" class="option-add-form" novalidate>
+            <label for="new-owner-input" class="sr-only">新增主人选项</label>
+            <input id="new-owner-input" type="text" maxlength="60" placeholder="例如：爸爸、妈妈、孩子">
+            <button type="submit" class="btn btn-primary">添加</button>
+          </form>
+          <div id="settings-owner-list" class="option-list"></div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <nav class="mobile-nav" aria-label="底部导航">
@@ -180,6 +266,15 @@
       <span>待补全</span>
       <span class="mobile-nav-badge is-hidden" id="mobile-pending-count">0</span>
     </button>
+    <button type="button" class="mobile-nav-btn" data-tab="settings">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h12M20 17h0"/>
+        <circle cx="16" cy="7" r="2"/>
+        <circle cx="10" cy="12" r="2"/>
+        <circle cx="18" cy="17" r="2"/>
+      </svg>
+      <span>书架主人</span>
+    </button>
   </nav>
 
   <!-- 确认入库弹层 -->
@@ -203,8 +298,16 @@
           </select>
         </label>
         <label class="field">
-          <span>书架位置（可选）</span>
-          <input id="confirm-shelf" type="text" list="shelf-options" placeholder="例如：客厅书柜-3层">
+          <span>书架位置</span>
+          <select id="confirm-shelf">
+            <option value="">未设置</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>主人 / 购买人</span>
+          <select id="confirm-owner">
+            <option value="">未设置</option>
+          </select>
         </label>
         <label class="field field-full">
           <span>标签（逗号分隔，可自由增删）</span>
@@ -253,20 +356,30 @@
             <span>出版时间</span>
             <input id="entry-pub-date" type="text" placeholder="例如：2016-12">
           </label>
-          <label class="field">
-            <span>阅读状态</span>
-            <select id="entry-status">
-              <option value="unread">买未读</option>
-              <option value="reading">在读</option>
-              <option value="read_keep">读过收藏</option>
-              <option value="read_sell">读过待出</option>
-              <option value="collect">收藏不读</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>书架位置</span>
-            <input id="entry-shelf" type="text" list="shelf-options" placeholder="例如：书房上层">
-          </label>
+          <div class="form-row-3 field-full">
+            <label class="field">
+              <span>阅读状态</span>
+              <select id="entry-status">
+                <option value="unread">买未读</option>
+                <option value="reading">在读</option>
+                <option value="read_keep">读过收藏</option>
+                <option value="read_sell">读过待出</option>
+                <option value="collect">收藏不读</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>书架位置</span>
+              <select id="entry-shelf">
+                <option value="">未设置</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>主人 / 购买人</span>
+              <select id="entry-owner">
+                <option value="">未设置</option>
+              </select>
+            </label>
+          </div>
           <label class="field field-full">
             <span>标签（逗号分隔）</span>
             <input id="entry-tags" type="text" placeholder="例如：文学, 小说, 经典">
@@ -318,9 +431,17 @@
             <span>书名（带书名入库时必填）</span>
             <input id="unresolved-title" type="text" placeholder="先记个书名，后续再补全出版社、封面等信息">
           </label>
-          <label class="field field-full">
-            <span>书架位置（可选）</span>
-            <input id="unresolved-shelf" type="text" list="shelf-options" placeholder="例如：客厅书柜-3层">
+          <label class="field">
+            <span>书架位置</span>
+            <select id="unresolved-shelf">
+              <option value="">未设置</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>主人 / 购买人</span>
+            <select id="unresolved-owner">
+              <option value="">未设置</option>
+            </select>
           </label>
           <label class="field field-full">
             <span>备注（可选）</span>
@@ -338,7 +459,6 @@
     </div>
   </div>
 
-  <datalist id="shelf-options"></datalist>
   <div id="toast" class="toast is-hidden" role="status" aria-live="polite"></div>
 
   <script src="/vendor/html5-qrcode.min.js" defer></script>

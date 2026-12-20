@@ -2,7 +2,7 @@ import sqlite3
 
 import pytest
 
-from app.db import BookRepository, DuplicateIsbnError
+from app.db import UNASSIGNED_FILTER, BookRepository, DuplicateIsbnError, DuplicateOptionError
 
 
 def test_create_find_and_duplicate_constraint(tmp_path):
@@ -317,5 +317,334 @@ def test_unresolved_book_sync_enrich_and_delete(tmp_path):
         after_delete = repo.get_unresolved_by_id(item["id"])
         assert after_delete is not None
         assert after_delete["book_id"] is None
+    finally:
+        repo.close()
+
+
+def test_legacy_migration_adds_owner_and_seeds_options_once(tmp_path):
+    db_path = tmp_path / "legacy_shelves.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE books (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            isbn TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            subtitle TEXT,
+            author TEXT,
+            translator TEXT,
+            publisher TEXT,
+            pub_date TEXT,
+            pages TEXT,
+            price TEXT,
+            description TEXT,
+            douban_rating REAL,
+            douban_url TEXT,
+            cover_url TEXT,
+            cover_file TEXT,
+            status TEXT NOT NULL DEFAULT 'unread',
+            shelf TEXT,
+            note TEXT,
+            tags TEXT NOT NULL DEFAULT '[]',
+            source TEXT NOT NULL DEFAULT 'manual',
+            added_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE unresolved_isbns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            isbn TEXT NOT NULL UNIQUE,
+            raw_isbn TEXT NOT NULL,
+            isbn10 TEXT,
+            title TEXT,
+            shelf TEXT,
+            note TEXT,
+            provider_errors TEXT NOT NULL DEFAULT '[]',
+            attempts INTEGER NOT NULL DEFAULT 1,
+            book_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            last_tried_at INTEGER NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO books (isbn, title, shelf, added_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        ("9787111544937", "旧书A", "客厅书柜", 1000, 1000),
+    )
+    conn.execute(
+        "INSERT INTO books (isbn, title, shelf, added_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        ("9787544291170", "旧书B", "   ", 1001, 1001),
+    )
+    conn.execute(
+        "INSERT INTO unresolved_isbns (isbn, raw_isbn, shelf, created_at, updated_at, last_tried_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        ("9787302054900", "9787302054900", "书房上层", 1002, 1002, 1002),
+    )
+    conn.commit()
+    conn.close()
+
+    repo = BookRepository(db_path)
+    try:
+        book_a = repo.find_by_isbn("9787111544937")
+        assert book_a is not None and book_a["owner"] is None
+        unres = repo.find_unresolved_by_isbn("9787302054900")
+        assert unres is not None and unres["owner"] is None
+
+        shelf_options = repo.list_options("shelf")
+        assert [opt["name"] for opt in shelf_options] == ["书房上层", "客厅书柜"]
+        assert all(opt["is_default"] is False for opt in shelf_options)
+        assert {opt["name"]: opt["book_count"] for opt in shelf_options} == {
+            "书房上层": 0,
+            "客厅书柜": 1,
+        }
+
+        # Delete a seeded option and reopen repo -> must NOT resurrect
+        living_opt = next(opt for opt in shelf_options if opt["name"] == "客厅书柜")
+        repo.delete_option(living_opt["id"])
+    finally:
+        repo.close()
+
+    repo2 = BookRepository(db_path)
+    try:
+        assert [opt["name"] for opt in repo2.list_options("shelf")] == ["书房上层"]
+        # Existing book still retains its shelf value and appears in list_shelves()
+        assert repo2.find_by_isbn("9787111544937")["shelf"] == "客厅书柜"
+        assert repo2.list_shelves() == ["书房上层", "客厅书柜"]
+    finally:
+        repo2.close()
+
+
+def test_legacy_migration_trims_padded_option_values(tmp_path):
+    db_path = tmp_path / "legacy_padded.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE books (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            isbn TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'unread',
+            shelf TEXT,
+            note TEXT,
+            tags TEXT NOT NULL DEFAULT '[]',
+            source TEXT NOT NULL DEFAULT 'manual',
+            added_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO books (isbn, title, shelf, added_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        ("9787111544937", "带空格书架", " 客厅书柜 ", 1000, 1000),
+    )
+    conn.commit()
+    conn.close()
+
+    repo = BookRepository(db_path)
+    try:
+        opts = repo.list_options("shelf")
+        assert [(o["name"], o["book_count"]) for o in opts] == [("客厅书柜", 1)]
+        assert repo.list_shelves() == ["客厅书柜"]
+        assert len(repo.list_books(shelf="客厅书柜")) == 1
+        repo.update_option(opts[0]["id"], name="客厅主柜", sync_books=True)
+        assert repo.find_by_isbn("9787111544937")["shelf"] == "客厅主柜"
+    finally:
+        repo.close()
+
+
+def test_update_option_idempotent_default_does_not_leak_transaction(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        opt = repo.create_option("shelf", "客厅", is_default=True)
+        assert repo._conn.in_transaction is False
+        again = repo.update_option(opt["id"], is_default=True)
+        assert again["is_default"] is True
+        assert repo._conn.in_transaction is False
+    finally:
+        repo.close()
+
+
+def test_unresolved_and_book_bidirectional_shelf_owner_sync(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        repo.create_option("shelf", "默认架", is_default=True)
+        repo.create_option("owner", "爸爸", is_default=True)
+
+        # apply_defaults=True only fills defaults for new unresolved records, preserves existing when _UNSET
+        first_item, first_book = repo.record_unresolved_with_book(
+            isbn="9787302054900",
+            raw_isbn="9787302054900",
+            title="占位书",
+            add_to_library=True,
+            apply_defaults=True,
+        )
+        assert first_item["shelf"] == "默认架"
+        assert first_item["owner"] == "爸爸"
+        assert first_book["shelf"] == "默认架"
+        assert first_book["owner"] == "爸爸"
+
+        # update_unresolved syncs shelf/owner back to linked book
+        updated_item = repo.update_unresolved(
+            first_item["id"],
+            {"shelf": "书房A", "owner": "妈妈"},
+        )
+        assert updated_item["shelf"] == "书房A"
+        assert updated_item["owner"] == "妈妈"
+        assert repo.get_by_id(first_book["id"])["shelf"] == "书房A"
+        assert repo.get_by_id(first_book["id"])["owner"] == "妈妈"
+
+        # Re-recording with omitted shelf/owner preserves existing values under lock
+        re_item, re_book = repo.record_unresolved_with_book(
+            isbn="9787302054900",
+            raw_isbn="9787302054900",
+            provider_errors=["404"],
+            apply_defaults=True,
+        )
+        assert re_item["shelf"] == "书房A"
+        assert re_item["owner"] == "妈妈"
+        assert re_book["shelf"] == "书房A"
+        assert re_book["owner"] == "妈妈"
+
+        # enrich_unresolved_and_book syncs updated shelf/owner back to unresolved record
+        enr_item, enr_book = repo.enrich_unresolved_and_book(
+            first_item["id"],
+            {"title": "正式书名", "shelf": "客厅B", "owner": "孩子", "source": "douban"},
+        )
+        assert enr_book["shelf"] == "客厅B"
+        assert enr_book["owner"] == "孩子"
+        assert enr_item["shelf"] == "客厅B"
+        assert enr_item["owner"] == "孩子"
+
+        # attach_manual_book_to_unresolved syncs shelf/owner to existing manual book
+        manual_book = repo.create(
+            {"isbn": "9787111544937", "title": "手录书", "shelf": "旧架", "owner": "旧主", "source": "manual"}
+        )
+        unres2 = repo.record_unresolved(isbn="9787111544937", raw_isbn="9787111544937")
+        att_item, att_book = repo.attach_manual_book_to_unresolved(
+            unres2["id"],
+            title="手录书改",
+            shelf="新架",
+            owner="新主",
+        )
+        assert att_item["shelf"] == "新架"
+        assert att_item["owner"] == "新主"
+        assert att_book["id"] == manual_book["id"]
+        assert att_book["shelf"] == "新架"
+        assert att_book["owner"] == "新主"
+
+        # Atomic summary & export snapshots exist and stay self-consistent
+        summary = repo.get_options_summary()
+        assert summary["defaults"] == {"shelf": "默认架", "owner": "爸爸"}
+        snapshot = repo.export_snapshot()
+        assert len(snapshot["books"]) == 2
+        assert len(snapshot["unresolved"]) == 2
+        assert len(snapshot["shelves"]) == 1
+        assert len(snapshot["owners"]) == 1
+    finally:
+        repo.close()
+
+
+def test_options_crud_single_default_rename_sync_and_delete(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        s1 = repo.create_option("shelf", "书房A", is_default=True)
+        s2 = repo.create_option("shelf", "客厅B", is_default=False)
+        o1 = repo.create_option("owner", "爸爸", is_default=True)
+        assert s1["is_default"] is True
+        assert repo.get_defaults() == {"shelf": "书房A", "owner": "爸爸"}
+
+        with pytest.raises(DuplicateOptionError):
+            repo.create_option("shelf", "书房A")
+
+        # Switching default clears previous default in same category
+        s2_def = repo.update_option(s2["id"], is_default=True)
+        assert s2_def["is_default"] is True
+        assert repo.get_option_by_id(s1["id"])["is_default"] is False
+        assert repo.get_defaults() == {"shelf": "客厅B", "owner": "爸爸"}
+
+        # Clearing default leaves category with no default
+        repo.update_option(s2["id"], is_default=False)
+        assert repo.get_defaults() == {"shelf": None, "owner": "爸爸"}
+
+        b1 = repo.create(
+            {
+                "isbn": "9787111544937",
+                "title": "CSAPP",
+                "shelf": "书房A",
+                "owner": "爸爸",
+            }
+        )
+        u1 = repo.record_unresolved(
+            isbn="9787302054900",
+            raw_isbn="9787302054900",
+            shelf="书房A",
+            owner="爸爸",
+            book_id=None,
+        )
+        b2 = repo.create({"isbn": "9787544291170", "title": "百年孤独"})
+        assert repo.unassigned_counts() == {"shelf": 1, "owner": 1}
+
+        # Rename syncs books and unresolved_isbns
+        renamed = repo.update_option(s1["id"], name="书房一号柜", sync_books=True)
+        assert renamed["name"] == "书房一号柜"
+        assert renamed["book_count"] == 1
+        assert repo.get_by_id(b1["id"])["shelf"] == "书房一号柜"
+        assert repo.get_unresolved_by_id(u1["id"])["shelf"] == "书房一号柜"
+        assert repo.get_by_id(b2["id"])["shelf"] is None
+
+        # Rename collision raises DuplicateOptionError and rolls back
+        with pytest.raises(DuplicateOptionError):
+            repo.update_option(s1["id"], name="客厅B", sync_books=True)
+        assert repo.get_by_id(b1["id"])["shelf"] == "书房一号柜"
+
+        # Delete keeps existing book values intact
+        repo.delete_option(o1["id"])
+        assert repo.get_option_by_id(o1["id"]) is None
+        assert repo.get_by_id(b1["id"])["owner"] == "爸爸"
+        assert repo.get_defaults()["owner"] is None
+    finally:
+        repo.close()
+
+
+def test_filter_by_owner_unassigned_and_batch_update_chunked(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        b1 = repo.create({"isbn": "9787111544937", "title": "书一", "shelf": "A架", "owner": "妈妈"})
+        b2 = repo.create({"isbn": "9787544291170", "title": "书二", "shelf": "", "owner": None})
+        b3 = repo.create({"isbn": "9780131103627", "title": "书三", "shelf": None, "owner": "爸爸"})
+        u3 = repo.record_unresolved(
+            isbn="9780131103627",
+            raw_isbn="9780131103627",
+            shelf=None,
+            owner="爸爸",
+            book_id=b3["id"],
+        )
+
+        assert [b["id"] for b in repo.list_books(owner="妈妈")] == [b1["id"]]
+        assert [b["id"] for b in repo.list_books(q="妈妈")] == [b1["id"]]
+        assert {b["id"] for b in repo.list_books(shelf=UNASSIGNED_FILTER)} == {b2["id"], b3["id"]}
+        assert [b["id"] for b in repo.list_books(owner=UNASSIGNED_FILTER)] == [b2["id"]]
+
+        # Partial update: only shelf
+        assert repo.batch_update_books([b2["id"], b3["id"]], shelf="新书架") == 2
+        assert repo.get_by_id(b2["id"])["shelf"] == "新书架"
+        assert repo.get_by_id(b2["id"])["owner"] is None
+        assert repo.get_by_id(b3["id"])["owner"] == "爸爸"
+        assert repo.get_unresolved_by_id(u3["id"])["shelf"] == "新书架"
+
+        # Explicit clear owner to None, leaving shelf untouched
+        assert repo.batch_update_books([b1["id"], b3["id"]], owner=None) == 2
+        assert repo.get_by_id(b1["id"])["shelf"] == "A架"
+        assert repo.get_by_id(b1["id"])["owner"] is None
+        assert repo.get_unresolved_by_id(u3["id"])["owner"] is None
+
+        # Chunked batch update across > 400 books
+        extra_ids = []
+        for idx in range(450):
+            row = repo.create({"isbn": f"978999{idx:07d}", "title": f"藏书{idx}"})
+            extra_ids.append(row["id"])
+        assert repo.batch_update_books(extra_ids, shelf="总库", owner="全家") == 450
+        assert len(repo.list_books(shelf="总库", owner="全家")) == 450
     finally:
         repo.close()

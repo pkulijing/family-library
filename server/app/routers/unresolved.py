@@ -109,16 +109,22 @@ def record_unresolved(
     if payload.add_to_library and not payload.title:
         raise HTTPException(status_code=400, detail="加入书库时书名不能为空")
 
+    sent = payload.model_dump(exclude_unset=True)
+    shelf_val = sent["shelf"] if "shelf" in sent else _UNSET
+    owner_val = sent["owner"] if "owner" in sent else _UNSET
+
     item_row, book_row = repo.record_unresolved_with_book(
         isbn=isbn,
         raw_isbn=raw_val,
         isbn10=isbn10,
         title=payload.title,
-        shelf=payload.shelf,
+        shelf=shelf_val,
+        owner=owner_val,
         note=payload.note,
         status=payload.status.value,
         provider_errors=payload.provider_errors,
         add_to_library=payload.add_to_library,
+        apply_defaults=True,
     )
     return UnresolvedCreateResponse(
         item=row_to_unresolved_out(item_row),
@@ -137,6 +143,7 @@ def attach_book_to_unresolved(
         item_id,
         title=payload.title,
         shelf=sent["shelf"] if "shelf" in sent else _UNSET,
+        owner=sent["owner"] if "owner" in sent else _UNSET,
         note=sent["note"] if "note" in sent else _UNSET,
         status=payload.status.value,
     )

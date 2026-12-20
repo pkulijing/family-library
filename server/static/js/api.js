@@ -9,7 +9,23 @@ async function parseJsonOrThrow(resp) {
     }
   }
   if (!resp.ok) {
-    const err = new Error(data?.detail || `请求失败 (${resp.status})`);
+    let message = `请求失败 (${resp.status})`;
+    const detail = data?.detail;
+    if (typeof detail === "string" && detail.trim()) {
+      message = detail;
+    } else if (Array.isArray(detail) && detail.length) {
+      message = detail
+        .map((item) => {
+          if (typeof item === "string") return item;
+          const msg = typeof item?.msg === "string"
+            ? item.msg.replace(/^Value error,\s*/, "").trim()
+            : "";
+          return msg || JSON.stringify(item);
+        })
+        .filter(Boolean)
+        .join("；");
+    }
+    const err = new Error(message);
     err.status = resp.status;
     err.data = data;
     throw err;
@@ -22,11 +38,12 @@ export async function lookupIsbn(isbn) {
   return parseJsonOrThrow(resp);
 }
 
-export async function listBooks({ q = "", status = "", shelf = "", tag = "" } = {}) {
+export async function listBooks({ q = "", status = "", shelf = "", owner = "", tag = "" } = {}) {
   const params = new URLSearchParams();
   if (q.trim()) params.set("q", q.trim());
   if (status) params.set("status", status);
   if (shelf) params.set("shelf", shelf);
+  if (owner) params.set("owner", owner);
   if (tag) params.set("tag", tag);
   const query = params.toString();
   const resp = await fetch(`/api/books${query ? `?${query}` : ""}`);
@@ -58,6 +75,47 @@ export async function updateBook(id, patch) {
 
 export async function deleteBook(id) {
   const resp = await fetch(`/api/books/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!resp.ok) {
+    await parseJsonOrThrow(resp);
+  }
+}
+
+export async function batchUpdateBooks(payload) {
+  const resp = await fetch("/api/books/batch", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(resp);
+}
+
+export async function listOptions() {
+  const resp = await fetch("/api/options");
+  return parseJsonOrThrow(resp);
+}
+
+export async function createOption(payload) {
+  const resp = await fetch("/api/options", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(resp);
+}
+
+export async function updateOption(id, patch) {
+  const resp = await fetch(`/api/options/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return parseJsonOrThrow(resp);
+}
+
+export async function deleteOption(id) {
+  const resp = await fetch(`/api/options/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
   if (!resp.ok) {

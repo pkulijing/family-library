@@ -723,3 +723,138 @@ def test_unconverged_review_fixes_regressions(tmp_path):
             assert repo.remove_cover_if_unreferenced(real_store, swapped[1]) is True
             assert not (tmp_path / "real_covers" / f1).exists()
             assert (tmp_path / "real_covers" / f2).exists()
+
+
+def test_options_api_defaults_batch_update_and_export(tmp_path):
+    client, _, _ = _make_client(tmp_path)
+    with client:
+        # 1. Create options & duplicate conflict
+        s1 = client.post("/api/options", json={"category": "shelf", "name": "客厅书柜-1", "is_default": True})
+        assert s1.status_code == 201
+        s1_id = s1.json()["id"]
+        assert s1.json()["is_default"] is True
+
+        s2 = client.post("/api/options", json={"category": "shelf", "name": "书房A"})
+        assert s2.status_code == 201
+        s2_id = s2.json()["id"]
+
+        dup = client.post("/api/options", json={"category": "shelf", "name": "客厅书柜-1"})
+        assert dup.status_code == 409
+
+        reserved = client.post("/api/options", json={"category": "shelf", "name": "__none__"})
+        assert reserved.status_code == 422
+        assert client.post("/api/options", json={"category": "shelf", "name": "__keep__"}).status_code == 422
+        assert client.post("/api/options", json={"category": "shelf", "name": "__clear__"}).status_code == 422
+
+        o1 = client.post("/api/options", json={"category": "owner", "name": "爸爸", "is_default": True})
+        assert o1.status_code == 201
+        o1_id = o1.json()["id"]
+
+        o2 = client.post("/api/options", json={"category": "owner", "name": "妈妈"})
+        assert o2.status_code == 201
+
+        # 2. POST /api/books applies defaults when omitted, keeps None when explicitly passed
+        b1_resp = client.post("/api/books", json={"isbn": "9787111544937", "title": "默认属性书"})
+        assert b1_resp.status_code == 201
+        b1 = b1_resp.json()
+        assert b1["shelf"] == "客厅书柜-1"
+        assert b1["owner"] == "爸爸"
+
+        b2_resp = client.post(
+            "/api/books",
+            json={"isbn": "9787544291170", "title": "显式清空书", "shelf": None, "owner": None},
+        )
+        assert b2_resp.status_code == 201
+        b2 = b2_resp.json()
+        assert b2["shelf"] is None
+        assert b2["owner"] is None
+
+        b3_resp = client.post(
+            "/api/books",
+            json={"isbn": "9780131103627", "title": "指定属性书", "shelf": "书房A", "owner": "妈妈"},
+        )
+        assert b3_resp.status_code == 201
+        b3 = b3_resp.json()
+
+        # 3. GET /api/options summary & unassigned_counts
+        opts = client.get("/api/options")
+        assert opts.status_code == 200
+        opts_data = opts.json()
+        assert opts_data["defaults"] == {"shelf": "客厅书柜-1", "owner": "爸爸"}
+        assert opts_data["unassigned_counts"] == {"shelf": 1, "owner": 1}
+        assert {item["name"]: item["book_count"] for item in opts_data["shelves"]} == {
+            "客厅书柜-1": 1,
+            "书房A": 1,
+        }
+
+        # 4. PATCH /api/options validation, default toggle & rename sync
+        assert client.patch(f"/api/options/{s1_id}", json={"name": None}).status_code == 400
+        assert client.patch(f"/api/options/{s1_id}", json={"is_default": None}).status_code == 400
+        renamed = client.patch(f"/api/options/{s1_id}", json={"name": "客厅主柜", "sync_books": True})
+        assert renamed.status_code == 200
+        assert client.get(f"/api/books/{b1['id']}").json()["shelf"] == "客厅主柜"
+
+        assert client.patch(f"/api/options/{s2_id}", json={"is_default": True}).status_code == 200
+        assert client.get("/api/options").json()["defaults"]["shelf"] == "书房A"
+
+        # 5. GET /api/books filtering by owner and __none__
+        listed_all = client.get("/api/books")
+        assert listed_all.status_code == 200
+        assert listed_all.json()["owners"] == ["爸爸", "妈妈"]
+
+        assert [b["id"] for b in client.get("/api/books", params={"owner": "爸爸"}).json()["items"]] == [b1["id"]]
+        assert [b["id"] for b in client.get("/api/books", params={"shelf": "__none__"}).json()["items"]] == [b2["id"]]
+        assert [b["id"] for b in client.get("/api/books", params={"owner": "__none__"}).json()["items"]] == [b2["id"]]
+
+        # 6. PATCH /api/books/batch must NOT be shadowed by /api/books/{book_id}
+        assert client.patch("/api/books/batch", json={"book_ids": [b1["id"]]}).status_code == 400
+        assert client.patch("/api/books/batch", json={"book_ids": [], "shelf": "书房A"}).status_code == 422
+        assert client.patch("/api/books/batch", json={"book_ids": [0], "shelf": "书房A"}).status_code == 422
+
+        batch_shelf = client.patch(
+            "/api/books/batch",
+            json={"book_ids": [b2["id"], b3["id"]], "shelf": "客厅主柜"},
+        )
+        assert batch_shelf.status_code == 200
+        assert batch_shelf.json() == {"updated": 2}
+        assert client.get(f"/api/books/{b2['id']}").json()["shelf"] == "客厅主柜"
+        assert client.get(f"/api/books/{b2['id']}").json()["owner"] is None
+        assert client.get(f"/api/books/{b3['id']}").json()["owner"] == "妈妈"
+
+        batch_clear = client.patch(
+            "/api/books/batch",
+            json={"book_ids": [b1["id"], b3["id"]], "owner": None},
+        )
+        assert batch_clear.status_code == 200
+        assert batch_clear.json() == {"updated": 2}
+        assert client.get(f"/api/books/{b1['id']}").json()["owner"] is None
+        assert client.get(f"/api/books/{b3['id']}").json()["owner"] is None
+
+        # 7. Export includes options
+        exported = client.get("/api/export")
+        assert exported.status_code == 200
+        exp_data = exported.json()
+        assert "options" in exp_data
+        assert [item["name"] for item in exp_data["options"]["shelves"]] == ["客厅主柜", "书房A"]
+        assert [item["name"] for item in exp_data["options"]["owners"]] == ["爸爸", "妈妈"]
+
+        # 8. Delete option preserves books & unresolved defaults
+        assert client.delete(f"/api/options/{o1_id}").status_code == 204
+        assert client.delete(f"/api/options/{o1_id}").status_code == 404
+        assert client.get("/api/options").json()["defaults"]["owner"] is None
+
+        # 9. POST /api/unresolved applies default shelf to brand-new record, does not overwrite existing when omitted
+        unres1 = client.post(
+            "/api/unresolved",
+            json={"isbn": "9787302054900", "title": "老书占位", "add_to_library": True},
+        )
+        assert unres1.status_code == 201
+        assert unres1.json()["item"]["shelf"] == "书房A"
+        assert unres1.json()["book"]["shelf"] == "书房A"
+
+        unres_again = client.post(
+            "/api/unresolved",
+            json={"isbn": "9787302054900", "provider_errors": ["douban: 404"], "add_to_library": False},
+        )
+        assert unres_again.status_code == 201
+        assert unres_again.json()["item"]["shelf"] == "书房A"

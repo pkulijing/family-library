@@ -1,18 +1,23 @@
 import {
   attachBookToUnresolved,
+  batchUpdateBooks,
   coverProxyUrl,
   createBook,
+  createOption,
   deleteBook,
+  deleteOption,
   deleteUnresolved,
   enrichUnresolved,
   getBook,
   listBooks,
+  listOptions,
   listUnresolved,
   lookupIsbn,
   recordUnresolved,
   retryUnresolved,
   unresolvedExportUrl,
   updateBook,
+  updateOption,
   updateUnresolved,
 } from "./api.js";
 import { canonicalizeIsbn, isbn13ToIsbn10 } from "./isbn.js";
@@ -34,15 +39,35 @@ const SOURCE_LABELS = {
   manual: "手动录入",
 };
 
+const UNASSIGNED_FILTER = "__none__";
+const BATCH_KEEP = "__keep__";
+const BATCH_CLEAR = "__clear__";
+
 const state = {
   activeTab: "scan",
   books: [],
   shelves: [],
+  owners: [],
   tags: [],
+  managedOptions: {
+    shelves: [],
+    owners: [],
+    defaults: { shelf: null, owner: null },
+    unassigned_counts: { shelf: 0, owner: 0 },
+  },
   filterQ: "",
   filterStatus: "",
   filterShelf: "",
+  filterOwner: "",
   filterTag: "",
+  batchMode: false,
+  selectedBookIds: new Set(),
+  lastClickedBookIndex: null,
+  editingOptionId: null,
+  batchSubmitting: false,
+  booksReqSeq: 0,
+  optionsReqSeq: 0,
+  detailSessionSeq: 0,
   pendingMetadata: null,
   pendingEnrichItem: null,
   pendingEnrichBook: null,
@@ -72,6 +97,7 @@ const els = {
     scan: document.getElementById("tab-scan"),
     shelf: document.getElementById("tab-shelf"),
     pending: document.getElementById("tab-pending"),
+    settings: document.getElementById("tab-settings"),
   },
   navButtons: document.querySelectorAll("[data-tab]"),
   headerCount: document.getElementById("header-count"),
@@ -79,13 +105,34 @@ const els = {
   mobilePendingCount: document.getElementById("mobile-pending-count"),
   shelfTotal: document.getElementById("shelf-total"),
   shelfFilter: document.getElementById("shelf-filter"),
+  ownerFilter: document.getElementById("owner-filter"),
   tagFilter: document.getElementById("tag-filter"),
-  shelfOptions: document.getElementById("shelf-options"),
   searchInput: document.getElementById("search-input"),
   statusChips: document.querySelectorAll("#status-chips .chip"),
+  btnToggleBatch: document.getElementById("btn-toggle-batch"),
+  batchBar: document.getElementById("batch-bar"),
+  batchCountLabel: document.getElementById("batch-count-label"),
+  batchHint: document.getElementById("batch-hint"),
+  btnBatchSelectAll: document.getElementById("btn-batch-select-all"),
+  btnBatchInvert: document.getElementById("btn-batch-invert"),
+  btnBatchClear: document.getElementById("btn-batch-clear"),
+  btnBatchExit: document.getElementById("btn-batch-exit"),
+  batchShelfSelect: document.getElementById("batch-shelf-select"),
+  batchOwnerSelect: document.getElementById("batch-owner-select"),
+  btnBatchApply: document.getElementById("btn-batch-apply"),
   bookGrid: document.getElementById("book-grid"),
   shelfEmpty: document.getElementById("shelf-empty"),
   btnEmptyGoScan: document.getElementById("btn-empty-go-scan"),
+
+  settingsUnassignedBar: document.getElementById("settings-unassigned-bar"),
+  settingsShelfDefaultBadge: document.getElementById("settings-shelf-default-badge"),
+  settingsOwnerDefaultBadge: document.getElementById("settings-owner-default-badge"),
+  addShelfForm: document.getElementById("add-shelf-form"),
+  newShelfInput: document.getElementById("new-shelf-input"),
+  settingsShelfList: document.getElementById("settings-shelf-list"),
+  addOwnerForm: document.getElementById("add-owner-form"),
+  newOwnerInput: document.getElementById("new-owner-input"),
+  settingsOwnerList: document.getElementById("settings-owner-list"),
 
   pendingTotal: document.getElementById("pending-total"),
   btnCopyPendingIsbns: document.getElementById("btn-copy-pending-isbns"),
@@ -103,6 +150,7 @@ const els = {
   btnToggleScan: document.getElementById("btn-toggle-scan"),
   btnToggleTorch: document.getElementById("btn-toggle-torch"),
   toggleContinuous: document.getElementById("toggle-continuous"),
+  scanDefaultsBar: document.getElementById("scan-defaults-bar"),
   manualIsbnForm: document.getElementById("manual-isbn-form"),
   isbnInput: document.getElementById("isbn-input"),
   btnLookupIsbn: document.getElementById("btn-lookup-isbn"),
@@ -116,6 +164,7 @@ const els = {
   confirmBody: document.getElementById("confirm-body"),
   confirmStatus: document.getElementById("confirm-status"),
   confirmShelf: document.getElementById("confirm-shelf"),
+  confirmOwner: document.getElementById("confirm-owner"),
   confirmTags: document.getElementById("confirm-tags"),
   btnConfirmSave: document.getElementById("btn-confirm-save"),
   btnConfirmEdit: document.getElementById("btn-confirm-edit"),
@@ -131,6 +180,7 @@ const els = {
   entryPubDate: document.getElementById("entry-pub-date"),
   entryStatus: document.getElementById("entry-status"),
   entryShelf: document.getElementById("entry-shelf"),
+  entryOwner: document.getElementById("entry-owner"),
   entryTags: document.getElementById("entry-tags"),
   entryNote: document.getElementById("entry-note"),
   entryError: document.getElementById("entry-error"),
@@ -148,6 +198,7 @@ const els = {
   unresolvedForm: document.getElementById("unresolved-form"),
   unresolvedTitle: document.getElementById("unresolved-title"),
   unresolvedShelf: document.getElementById("unresolved-shelf"),
+  unresolvedOwner: document.getElementById("unresolved-owner"),
   unresolvedNote: document.getElementById("unresolved-note"),
   unresolvedError: document.getElementById("unresolved-error"),
   btnUnresolvedSaveBook: document.getElementById("btn-unresolved-save-book"),
@@ -313,6 +364,7 @@ function closeModal(modalEl) {
     state.editingBook = null;
     state.entryExtraFields = null;
   } else if (modalEl === els.detailModal) {
+    state.detailSessionSeq += 1;
     state.detailBook = null;
   } else if (modalEl === els.unresolvedModal) {
     state.unresolvedContext = null;
@@ -348,6 +400,462 @@ const scanner = new IsbnScanner({
   },
 });
 
+function getOptionItems(category) {
+  return category === "shelf"
+    ? (state.managedOptions.shelves || [])
+    : (state.managedOptions.owners || []);
+}
+
+function getDefaultShelf() {
+  return state.managedOptions.defaults?.shelf || "";
+}
+
+function getDefaultOwner() {
+  return state.managedOptions.defaults?.owner || "";
+}
+
+function populateOptionSelect(selectEl, options, { currentValue = "", emptyLabel = "未设置" } = {}) {
+  if (!selectEl) return;
+  const list = Array.isArray(options) ? options : [];
+  const targetVal = currentValue || "";
+  selectEl.innerHTML = "";
+
+  const emptyOpt = document.createElement("option");
+  emptyOpt.value = "";
+  emptyOpt.textContent = (!list.length && !targetVal)
+    ? `${emptyLabel}（可前往管理页添加）`
+    : emptyLabel;
+  selectEl.appendChild(emptyOpt);
+
+  const names = new Set();
+  for (const item of list) {
+    names.add(item.name);
+    const opt = document.createElement("option");
+    opt.value = item.name;
+    opt.textContent = item.is_default ? `${item.name}（默认）` : item.name;
+    selectEl.appendChild(opt);
+  }
+
+  if (targetVal && !names.has(targetVal)) {
+    const legacyOpt = document.createElement("option");
+    legacyOpt.value = targetVal;
+    legacyOpt.textContent = `${targetVal}（未在预设中）`;
+    selectEl.appendChild(legacyOpt);
+  }
+  selectEl.value = targetVal;
+}
+
+function populateBatchSelect(selectEl, options, { keepLabel = "保持不变", clearLabel = "清空" } = {}) {
+  if (!selectEl) return;
+  const list = Array.isArray(options) ? options : [];
+  const prev = selectEl.value || BATCH_KEEP;
+  selectEl.innerHTML = "";
+
+  const keepOpt = document.createElement("option");
+  keepOpt.value = BATCH_KEEP;
+  keepOpt.textContent = keepLabel;
+  selectEl.appendChild(keepOpt);
+
+  const clearOpt = document.createElement("option");
+  clearOpt.value = BATCH_CLEAR;
+  clearOpt.textContent = clearLabel;
+  selectEl.appendChild(clearOpt);
+
+  const validValues = new Set([BATCH_KEEP, BATCH_CLEAR]);
+  for (const item of list) {
+    validValues.add(item.name);
+    const opt = document.createElement("option");
+    opt.value = item.name;
+    opt.textContent = item.is_default ? `${item.name}（默认）` : item.name;
+    selectEl.appendChild(opt);
+  }
+
+  selectEl.value = validValues.has(prev) ? prev : BATCH_KEEP;
+}
+
+function renderScanDefaultsBar() {
+  if (!els.scanDefaultsBar) return;
+  const defaultShelf = getDefaultShelf();
+  const defaultOwner = getDefaultOwner();
+  const shelfBadge = defaultShelf
+    ? `<span class="badge badge-muted">书架：${escapeHtml(defaultShelf)}</span>`
+    : `<span class="badge badge-muted">书架：未设默认</span>`;
+  const ownerBadge = defaultOwner
+    ? `<span class="badge badge-owner">主人：${escapeHtml(defaultOwner)}</span>`
+    : `<span class="badge badge-muted">主人：未设默认</span>`;
+
+  els.scanDefaultsBar.innerHTML = `
+    <div class="scan-defaults-items">
+      <span>新书默认：</span>
+      ${shelfBadge}
+      ${ownerBadge}
+    </div>
+    <button type="button" class="scan-defaults-link" id="btn-goto-settings">配置默认值</button>
+  `;
+  els.scanDefaultsBar.querySelector("#btn-goto-settings")?.addEventListener("click", () => {
+    switchTab("settings");
+  });
+}
+
+function syncBatchSelects() {
+  populateBatchSelect(els.batchShelfSelect, getOptionItems("shelf"), {
+    keepLabel: "保持不变",
+    clearLabel: "清空书架",
+  });
+  populateBatchSelect(els.batchOwnerSelect, getOptionItems("owner"), {
+    keepLabel: "保持不变",
+    clearLabel: "清空主人",
+  });
+}
+
+function updateBatchUI() {
+  els.btnToggleBatch.classList.toggle("is-active-toggle", state.batchMode);
+  els.btnToggleBatch.textContent = state.batchMode ? "退出批量" : "批量修改";
+  els.btnToggleBatch.disabled = state.batchSubmitting;
+  els.batchBar.classList.toggle("is-hidden", !state.batchMode);
+  els.bookGrid.classList.toggle("is-batch-mode", state.batchMode);
+
+  const selectedCount = state.selectedBookIds.size;
+  const visibleCount = state.books.length;
+  els.batchCountLabel.textContent = `已选 ${selectedCount} / 当前列表 ${visibleCount} 本`;
+
+  const hasOptions = getOptionItems("shelf").length > 0 || getOptionItems("owner").length > 0;
+  els.batchHint.textContent = hasOptions
+    ? "点击卡片勾选，按住 Shift 可区间选择"
+    : "尚未预设书架或主人选项，可前往「书架与主人」添加，或先使用清空";
+
+  const hasChange =
+    els.batchShelfSelect.value !== BATCH_KEEP || els.batchOwnerSelect.value !== BATCH_KEEP;
+  els.btnBatchSelectAll.disabled = state.batchSubmitting || visibleCount === 0;
+  els.btnBatchInvert.disabled = state.batchSubmitting || visibleCount === 0;
+  els.btnBatchClear.disabled = state.batchSubmitting || selectedCount === 0;
+  els.btnBatchExit.disabled = state.batchSubmitting;
+  els.batchShelfSelect.disabled = state.batchSubmitting;
+  els.batchOwnerSelect.disabled = state.batchSubmitting;
+  els.btnBatchApply.disabled = state.batchSubmitting || selectedCount === 0 || !hasChange;
+  els.btnBatchApply.textContent = state.batchSubmitting ? "修改中…" : "应用修改";
+}
+
+function setBatchMode(enabled) {
+  state.batchMode = Boolean(enabled);
+  if (!state.batchMode) {
+    state.selectedBookIds.clear();
+    state.lastClickedBookIndex = null;
+    els.batchShelfSelect.value = BATCH_KEEP;
+    els.batchOwnerSelect.value = BATCH_KEEP;
+  }
+  renderBooks();
+  updateBatchUI();
+}
+
+function syncBatchCardClasses() {
+  els.bookGrid.querySelectorAll(".book-card[data-book-id]").forEach((card) => {
+    const id = Number(card.dataset.bookId);
+    const selected = state.selectedBookIds.has(id);
+    card.classList.toggle("is-selected", selected);
+    card.setAttribute("aria-pressed", selected ? "true" : "false");
+    const indicator = card.querySelector(".book-select-indicator");
+    if (indicator) {
+      indicator.textContent = selected ? "✓" : "";
+    }
+  });
+}
+
+function jumpToShelfFilter({ shelf = undefined, owner = undefined, enterBatch = false } = {}) {
+  state.filterQ = "";
+  els.searchInput.value = "";
+  state.filterStatus = "";
+  els.statusChips.forEach((c) => c.classList.toggle("is-active", (c.dataset.status || "") === ""));
+  state.filterTag = "";
+  els.tagFilter.value = "";
+  state.filterShelf = shelf !== undefined ? shelf : "";
+  state.filterOwner = owner !== undefined ? owner : "";
+  state.batchMode = Boolean(enterBatch);
+  state.selectedBookIds.clear();
+  state.lastClickedBookIndex = null;
+  if (state.batchMode) {
+    syncBatchSelects();
+    els.batchShelfSelect.value = BATCH_KEEP;
+    els.batchOwnerSelect.value = BATCH_KEEP;
+  }
+  updateBatchUI();
+  switchTab("shelf");
+}
+
+function renderOptionCategory(category) {
+  const isShelf = category === "shelf";
+  const list = getOptionItems(category);
+  const badgeEl = isShelf ? els.settingsShelfDefaultBadge : els.settingsOwnerDefaultBadge;
+  const listEl = isShelf ? els.settingsShelfList : els.settingsOwnerList;
+  const defaultVal = isShelf ? getDefaultShelf() : getDefaultOwner();
+
+  if (badgeEl) {
+    badgeEl.textContent = defaultVal ? `默认：${defaultVal}` : "未设默认";
+    badgeEl.className = defaultVal ? "badge badge-accent" : "badge badge-muted";
+  }
+  if (!listEl) return;
+
+  let preservedDraft = null;
+  let preservedFocus = false;
+  let preservedSelStart = null;
+  let preservedSelEnd = null;
+  if (state.editingOptionId !== null) {
+    const existingForm = listEl.querySelector(
+      `.option-rename-form[data-option-id="${state.editingOptionId}"]`
+    );
+    const existingInput = existingForm?.querySelector("input");
+    if (existingInput) {
+      preservedDraft = existingInput.value;
+      preservedFocus = document.activeElement === existingInput;
+      preservedSelStart = existingInput.selectionStart;
+      preservedSelEnd = existingInput.selectionEnd;
+    }
+  }
+
+  listEl.innerHTML = "";
+  if (!list.length) {
+    const empty = document.createElement("p");
+    empty.className = "option-empty";
+    empty.textContent = isShelf
+      ? "还没有书架选项，在上方添加一个吧"
+      : "还没有主人 / 购买人选项，在上方添加一个吧";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const item of list) {
+    const row = document.createElement("div");
+    row.className = "option-row";
+
+    if (state.editingOptionId === item.id) {
+      const form = document.createElement("form");
+      form.className = "option-rename-form";
+      form.dataset.optionId = String(item.id);
+      form.innerHTML = `
+        <input type="text" maxlength="60" value="${escapeHtml(item.name)}" aria-label="重命名选项">
+        <button type="submit" class="btn btn-primary btn-sm">保存</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="cancel-rename">取消</button>
+      `;
+      const input = form.querySelector("input");
+      if (preservedDraft !== null) {
+        input.value = preservedDraft;
+      }
+      const saveBtn = form.querySelector('button[type="submit"]');
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const nextName = input.value.trim();
+        if (!nextName) {
+          showToast("名称不能为空");
+          input.focus();
+          return;
+        }
+        if (nextName === item.name) {
+          if (state.editingOptionId === item.id) {
+            state.editingOptionId = null;
+          }
+          renderSettings();
+          return;
+        }
+        saveBtn.disabled = true;
+        try {
+          await updateOption(item.id, { name: nextName, sync_books: true });
+          if (state.editingOptionId === item.id) {
+            state.editingOptionId = null;
+          }
+          showToast(`已重命名为「${nextName}」并同步相关书目`);
+          await Promise.all([refreshOptions(), refreshBooks(), refreshUnresolved()]);
+        } catch (err) {
+          showToast(`重命名失败：${err.message}`);
+          saveBtn.disabled = false;
+        }
+      });
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          if (state.editingOptionId === item.id) {
+            state.editingOptionId = null;
+          }
+          renderSettings();
+        }
+      });
+      form.querySelector('[data-action="cancel-rename"]')?.addEventListener("click", () => {
+        if (state.editingOptionId === item.id) {
+          state.editingOptionId = null;
+        }
+        renderSettings();
+      });
+      row.appendChild(form);
+      fragment.appendChild(row);
+      if (preservedDraft === null) {
+        window.setTimeout(() => {
+          input.focus();
+          input.select();
+        }, 0);
+      } else if (preservedFocus) {
+        window.setTimeout(() => {
+          input.focus();
+          if (preservedSelStart !== null && preservedSelEnd !== null) {
+            input.setSelectionRange(preservedSelStart, preservedSelEnd);
+          }
+        }, 0);
+      }
+      continue;
+    }
+
+    row.innerHTML = `
+      <div class="option-row-main">
+        <div class="option-row-title">
+          <span>${escapeHtml(item.name)}</span>
+          ${item.is_default ? `<span class="badge badge-accent">默认</span>` : ""}
+        </div>
+        <button type="button" class="option-count-btn" data-action="view-books">${escapeHtml(item.book_count)} 本书</button>
+      </div>
+      <div class="option-row-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-default">${item.is_default ? "取消默认" : "设为默认"}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="rename">重命名</button>
+        <button type="button" class="btn btn-danger btn-sm" data-action="delete">删除</button>
+      </div>
+    `;
+
+    row.querySelector('[data-action="view-books"]')?.addEventListener("click", () => {
+      jumpToShelfFilter({
+        shelf: isShelf ? item.name : undefined,
+        owner: isShelf ? undefined : item.name,
+        enterBatch: false,
+      });
+    });
+
+    row.querySelector('[data-action="toggle-default"]')?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await updateOption(item.id, { is_default: !item.is_default });
+        showToast(item.is_default ? `已取消默认「${item.name}」` : `已将「${item.name}」设为默认`);
+        await refreshOptions();
+      } catch (err) {
+        showToast(`更新默认值失败：${err.message}`);
+        btn.disabled = false;
+      }
+    });
+
+    row.querySelector('[data-action="rename"]')?.addEventListener("click", () => {
+      state.editingOptionId = item.id;
+      renderSettings();
+    });
+
+    row.querySelector('[data-action="delete"]')?.addEventListener("click", async () => {
+      const tip = item.book_count > 0
+        ? `确定删除预设选项「${item.name}」吗？已有 ${item.book_count} 本书的记录会保留原值，不会被清空。`
+        : `确定删除预设选项「${item.name}」吗？`;
+      if (!window.confirm(tip)) return;
+      try {
+        await deleteOption(item.id);
+        showToast(`已删除选项「${item.name}」`);
+        await Promise.all([refreshOptions(), refreshBooks()]);
+      } catch (err) {
+        showToast(`删除失败：${err.message}`);
+      }
+    });
+
+    fragment.appendChild(row);
+  }
+  listEl.appendChild(fragment);
+}
+
+function renderSettings() {
+  const missingShelf = Number(state.managedOptions.unassigned_counts?.shelf || 0);
+  const missingOwner = Number(state.managedOptions.unassigned_counts?.owner || 0);
+  if (missingShelf > 0 || missingOwner > 0) {
+    const parts = [];
+    if (missingShelf > 0) parts.push(`<strong>${missingShelf}</strong> 本未设置书架`);
+    if (missingOwner > 0) parts.push(`<strong>${missingOwner}</strong> 本未设置主人`);
+    els.settingsUnassignedBar.innerHTML = `
+      <span>当前有 ${parts.join("，")}，可一键筛选并进入批量修改。</span>
+      <div class="unassigned-actions">
+        ${missingShelf > 0 ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-fix-missing-shelf">批量补全书架</button>` : ""}
+        ${missingOwner > 0 ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-fix-missing-owner">批量补全主人</button>` : ""}
+      </div>
+    `;
+    els.settingsUnassignedBar.classList.remove("is-hidden");
+    els.settingsUnassignedBar.querySelector("#btn-fix-missing-shelf")?.addEventListener("click", () => {
+      jumpToShelfFilter({ shelf: UNASSIGNED_FILTER, enterBatch: true });
+    });
+    els.settingsUnassignedBar.querySelector("#btn-fix-missing-owner")?.addEventListener("click", () => {
+      jumpToShelfFilter({ owner: UNASSIGNED_FILTER, enterBatch: true });
+    });
+  } else {
+    els.settingsUnassignedBar.classList.add("is-hidden");
+    els.settingsUnassignedBar.innerHTML = "";
+  }
+
+  renderOptionCategory("shelf");
+  renderOptionCategory("owner");
+}
+
+async function refreshOptions() {
+  const seq = ++state.optionsReqSeq;
+  try {
+    const data = await listOptions();
+    if (seq !== state.optionsReqSeq) return;
+    state.managedOptions = {
+      shelves: data.shelves || [],
+      owners: data.owners || [],
+      defaults: data.defaults || { shelf: null, owner: null },
+      unassigned_counts: data.unassigned_counts || { shelf: 0, owner: 0 },
+    };
+    renderScanDefaultsBar();
+    syncBatchSelects();
+    renderSettings();
+    updateBatchUI();
+  } catch (err) {
+    if (seq === state.optionsReqSeq) {
+      showToast(`加载选项配置失败：${err.message}`);
+    }
+  }
+}
+
+async function applyBatchUpdate() {
+  if (state.batchSubmitting) return;
+  const bookIds = [...state.selectedBookIds];
+  if (!bookIds.length) {
+    showToast("请先勾选要修改的书籍");
+    return;
+  }
+
+  const shelfChoice = els.batchShelfSelect.value;
+  const ownerChoice = els.batchOwnerSelect.value;
+  const payload = { book_ids: bookIds };
+  if (shelfChoice === BATCH_CLEAR) {
+    payload.shelf = null;
+  } else if (shelfChoice !== BATCH_KEEP) {
+    payload.shelf = shelfChoice;
+  }
+  if (ownerChoice === BATCH_CLEAR) {
+    payload.owner = null;
+  } else if (ownerChoice !== BATCH_KEEP) {
+    payload.owner = ownerChoice;
+  }
+  if (!("shelf" in payload) && !("owner" in payload)) {
+    showToast("请至少选择要修改的书架或主人");
+    return;
+  }
+
+  state.batchSubmitting = true;
+  updateBatchUI();
+  try {
+    const res = await batchUpdateBooks(payload);
+    state.selectedBookIds.clear();
+    state.lastClickedBookIndex = null;
+    showToast(`已批量更新 ${res.updated} 本书`);
+    await Promise.all([refreshBooks(), refreshOptions(), refreshUnresolved()]);
+  } catch (err) {
+    showToast(`批量修改失败：${err.message}`);
+  } finally {
+    state.batchSubmitting = false;
+    updateBatchUI();
+  }
+}
+
 function switchTab(tab) {
   state.activeTab = tab;
   Object.entries(els.tabPanels).forEach(([key, panel]) => {
@@ -362,11 +870,17 @@ function switchTab(tab) {
       scanner.pause();
     }
     refreshBooks();
+    refreshOptions();
   } else if (tab === "pending") {
     if (scanner.running && !scanner.paused) {
       scanner.pause();
     }
     refreshUnresolved();
+  } else if (tab === "settings") {
+    if (scanner.running && !scanner.paused) {
+      scanner.pause();
+    }
+    refreshOptions();
   } else if (tab === "scan") {
     if (scanner.running && scanner.paused) {
       if (!hasOpenModal() && !isRetryBusy()) {
@@ -376,6 +890,7 @@ function switchTab(tab) {
       }
     }
     lookupQueue.drain();
+    renderScanDefaultsBar();
   }
   renderScanQueue(lookupQueue.snapshot());
 }
@@ -383,19 +898,61 @@ function switchTab(tab) {
 function updateShelves(shelves) {
   state.shelves = shelves || [];
   const currentFilter = state.filterShelf;
-  els.shelfFilter.innerHTML = `<option value="">全部书架</option>`;
-  els.shelfOptions.innerHTML = "";
+  els.shelfFilter.innerHTML = "";
+
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "全部书架";
+  els.shelfFilter.appendChild(allOpt);
+
+  const noneOpt = document.createElement("option");
+  noneOpt.value = UNASSIGNED_FILTER;
+  noneOpt.textContent = "未设置书架";
+  els.shelfFilter.appendChild(noneOpt);
+
   for (const shelf of state.shelves) {
     const opt = document.createElement("option");
     opt.value = shelf;
     opt.textContent = shelf;
     els.shelfFilter.appendChild(opt);
-
-    const dataOpt = document.createElement("option");
-    dataOpt.value = shelf;
-    els.shelfOptions.appendChild(dataOpt);
   }
-  els.shelfFilter.value = state.shelves.includes(currentFilter) ? currentFilter : "";
+  const keepFilter = currentFilter === UNASSIGNED_FILTER || state.shelves.includes(currentFilter);
+  const filterInvalidated = !keepFilter && Boolean(currentFilter);
+  if (filterInvalidated) {
+    state.filterShelf = "";
+  }
+  els.shelfFilter.value = keepFilter ? currentFilter : "";
+  return filterInvalidated;
+}
+
+function updateOwners(owners) {
+  state.owners = owners || [];
+  const currentFilter = state.filterOwner;
+  els.ownerFilter.innerHTML = "";
+
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "全部主人";
+  els.ownerFilter.appendChild(allOpt);
+
+  const noneOpt = document.createElement("option");
+  noneOpt.value = UNASSIGNED_FILTER;
+  noneOpt.textContent = "未设置主人";
+  els.ownerFilter.appendChild(noneOpt);
+
+  for (const owner of state.owners) {
+    const opt = document.createElement("option");
+    opt.value = owner;
+    opt.textContent = owner;
+    els.ownerFilter.appendChild(opt);
+  }
+  const keepFilter = currentFilter === UNASSIGNED_FILTER || state.owners.includes(currentFilter);
+  const filterInvalidated = !keepFilter && Boolean(currentFilter);
+  if (filterInvalidated) {
+    state.filterOwner = "";
+  }
+  els.ownerFilter.value = keepFilter ? currentFilter : "";
+  return filterInvalidated;
 }
 
 function updateTags(tags) {
@@ -421,6 +978,7 @@ function updateTags(tags) {
 
 function renderBooks() {
   els.bookGrid.innerHTML = "";
+  els.bookGrid.classList.toggle("is-batch-mode", state.batchMode);
   if (!state.books.length) {
     els.shelfEmpty.classList.remove("is-hidden");
     return;
@@ -428,16 +986,31 @@ function renderBooks() {
   els.shelfEmpty.classList.add("is-hidden");
 
   const fragment = document.createDocumentFragment();
-  for (const book of state.books) {
+  state.books.forEach((book, idx) => {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "book-card";
+    card.dataset.bookId = String(book.id);
 
+    const isSelected = state.batchMode && state.selectedBookIds.has(book.id);
+    if (isSelected) {
+      card.classList.add("is-selected");
+    }
+    if (state.batchMode) {
+      card.setAttribute("aria-pressed", isSelected ? "true" : "false");
+    }
+
+    const selectIndicator = state.batchMode
+      ? `<span class="book-select-indicator" aria-hidden="true">${isSelected ? "✓" : ""}</span>`
+      : "";
     const ratingBadge = book.douban_rating != null
       ? `<span class="badge badge-gold">豆瓣 ${escapeHtml(book.douban_rating.toFixed(1))}</span>`
       : "";
     const shelfBadge = book.shelf
-      ? `<span class="badge badge-muted">${escapeHtml(book.shelf)}</span>`
+      ? `<span class="badge badge-muted">书架：${escapeHtml(book.shelf)}</span>`
+      : "";
+    const ownerBadge = book.owner
+      ? `<span class="badge badge-owner">主人：${escapeHtml(book.owner)}</span>`
       : "";
     const statusLabel = STATUS_LABELS[book.status] || book.status;
     const sourceLabel = SOURCE_LABELS[book.source] || book.source || "未知";
@@ -454,6 +1027,7 @@ function renderBooks() {
       : "";
 
     card.innerHTML = `
+      ${selectIndicator}
       ${renderCoverHtml(book.cover_local_url, book.title)}
       <div class="book-info">
         <p class="book-title">${escapeHtml(book.title)}</p>
@@ -465,35 +1039,82 @@ function renderBooks() {
           <span class="badge badge-muted">来源：${escapeHtml(sourceLabel)}</span>
           ${ratingBadge}
           ${shelfBadge}
+          ${ownerBadge}
           ${tagBadges}
           ${extraTagCount}
         </div>
       </div>
     `;
-    card.addEventListener("click", () => openDetailModal(book));
+    card.addEventListener("click", (ev) => {
+      if (!state.batchMode) {
+        openDetailModal(book);
+        return;
+      }
+      if (state.batchSubmitting) {
+        return;
+      }
+      const shouldSelect = !state.selectedBookIds.has(book.id);
+      if (ev.shiftKey && state.lastClickedBookIndex !== null) {
+        const start = Math.min(state.lastClickedBookIndex, idx);
+        const end = Math.max(state.lastClickedBookIndex, idx);
+        for (let i = start; i <= end; i += 1) {
+          const targetId = state.books[i].id;
+          if (shouldSelect) {
+            state.selectedBookIds.add(targetId);
+          } else {
+            state.selectedBookIds.delete(targetId);
+          }
+        }
+      } else if (shouldSelect) {
+        state.selectedBookIds.add(book.id);
+      } else {
+        state.selectedBookIds.delete(book.id);
+      }
+      state.lastClickedBookIndex = idx;
+      syncBatchCardClasses();
+      updateBatchUI();
+    });
     fragment.appendChild(card);
-  }
+  });
   els.bookGrid.appendChild(fragment);
   attachCoverFallbacks(els.bookGrid);
 }
 
 async function refreshBooks() {
+  const seq = ++state.booksReqSeq;
   try {
     const data = await listBooks({
       q: state.filterQ,
       status: state.filterStatus,
       shelf: state.filterShelf,
+      owner: state.filterOwner,
       tag: state.filterTag,
     });
+    if (seq !== state.booksReqSeq) return;
     state.books = data.items || [];
+    const visibleIds = new Set(state.books.map((book) => book.id));
+    for (const selectedId of [...state.selectedBookIds]) {
+      if (!visibleIds.has(selectedId)) {
+        state.selectedBookIds.delete(selectedId);
+      }
+    }
+    state.lastClickedBookIndex = null;
     const totalAll = data.stats?.total ?? state.books.length;
     els.headerCount.textContent = String(totalAll);
     els.shelfTotal.textContent = String(data.total ?? state.books.length);
-    updateShelves(data.shelves);
+    const shelfReset = updateShelves(data.shelves);
+    const ownerReset = updateOwners(data.owners);
     updateTags(data.tags);
+    if (shelfReset || ownerReset) {
+      refreshBooks();
+      return;
+    }
     renderBooks();
+    updateBatchUI();
   } catch (err) {
-    showToast(`加载书库失败：${err.message}`);
+    if (seq === state.booksReqSeq) {
+      showToast(`加载书库失败：${err.message}`);
+    }
   }
 }
 
@@ -542,6 +1163,7 @@ function renderPending() {
 
     const metaParts = [];
     if (item.shelf) metaParts.push(`书架：${item.shelf}`);
+    if (item.owner) metaParts.push(`主人：${item.owner}`);
     if (item.note) metaParts.push(`备注：${item.note}`);
     if (item.last_tried_at) metaParts.push(`最近查询：${formatDateTime(item.last_tried_at)}`);
 
@@ -838,7 +1460,7 @@ function openUnresolvedModal({
   const isEdit = mode === "edit" && Boolean(item);
   els.unresolvedModalTitle.textContent = isEdit ? "编辑待补全记录" : "未查到书目 · 兜底记录";
   els.btnUnresolvedSaveBook.textContent = isEdit
-    ? (item.book_id ? "保存并同步书名" : "带书名入库")
+    ? (item.book_id ? "保存并同步到书库" : "带书名入库")
     : "带书名入库并记入待补全";
   els.btnUnresolvedRecordOnly.textContent = isEdit ? "仅保存记录" : "仅记下 ISBN，稍后处理";
   els.btnUnresolvedFullManual.classList.toggle("is-hidden", isEdit && Boolean(item?.book_id));
@@ -857,9 +1479,12 @@ function openUnresolvedModal({
   els.unresolvedSummary.innerHTML = isbnLines.join("");
 
   els.unresolvedTitle.value = target?.title || target?.book_title || "";
-  els.unresolvedShelf.value = isEdit
-    ? (target?.shelf || "")
-    : (target?.shelf || els.confirmShelf.value || "");
+  populateOptionSelect(els.unresolvedShelf, getOptionItems("shelf"), {
+    currentValue: isEdit ? (target?.shelf || "") : (target?.shelf || getDefaultShelf()),
+  });
+  populateOptionSelect(els.unresolvedOwner, getOptionItems("owner"), {
+    currentValue: isEdit ? (target?.owner || "") : (target?.owner || getDefaultOwner()),
+  });
   els.unresolvedNote.value = target?.note || "";
   setUnresolvedActionsDisabled(false);
 
@@ -904,8 +1529,15 @@ function openConfirmModal(metadata, { enrichItem = null, existingBook = null } =
   `;
   attachCoverFallbacks(els.confirmBody);
   els.confirmStatus.value = isEnrich ? (existingBook?.status || "unread") : "unread";
+  const initialShelf = isEnrich
+    ? (existingBook ? (existingBook.shelf || enrichItem.shelf || "") : (enrichItem.shelf || getDefaultShelf()))
+    : getDefaultShelf();
+  const initialOwner = isEnrich
+    ? (existingBook ? (existingBook.owner || enrichItem.owner || "") : (enrichItem.owner || getDefaultOwner()))
+    : getDefaultOwner();
+  populateOptionSelect(els.confirmShelf, getOptionItems("shelf"), { currentValue: initialShelf || "" });
+  populateOptionSelect(els.confirmOwner, getOptionItems("owner"), { currentValue: initialOwner || "" });
   if (isEnrich) {
-    els.confirmShelf.value = existingBook?.shelf || enrichItem.shelf || "";
     els.confirmTags.value = formatTagsInput(mergeTags(existingBook?.tags, metadata.tags));
   } else {
     els.confirmTags.value = formatTagsInput(metadata.tags);
@@ -913,7 +1545,14 @@ function openConfirmModal(metadata, { enrichItem = null, existingBook = null } =
   openModal(els.confirmModal);
 }
 
-function openEntryModal({ book = null, metadata = null, prefillIsbn = "" } = {}) {
+function openEntryModal({
+  book = null,
+  metadata = null,
+  prefillIsbn = "",
+  prefillShelf = undefined,
+  prefillOwner = undefined,
+  prefillNote = "",
+} = {}) {
   state.editingBook = book;
   state.entryExtraFields = null;
   els.entryError.classList.add("is-hidden");
@@ -929,7 +1568,8 @@ function openEntryModal({ book = null, metadata = null, prefillIsbn = "" } = {})
     els.entryPublisher.value = book.publisher || "";
     els.entryPubDate.value = book.pub_date || "";
     els.entryStatus.value = book.status || "unread";
-    els.entryShelf.value = book.shelf || "";
+    populateOptionSelect(els.entryShelf, getOptionItems("shelf"), { currentValue: book.shelf || "" });
+    populateOptionSelect(els.entryOwner, getOptionItems("owner"), { currentValue: book.owner || "" });
     els.entryTags.value = formatTagsInput(book.tags);
     els.entryNote.value = book.note || "";
   } else {
@@ -941,10 +1581,13 @@ function openEntryModal({ book = null, metadata = null, prefillIsbn = "" } = {})
     els.entryTranslator.value = metadata?.translator || "";
     els.entryPublisher.value = metadata?.publisher || "";
     els.entryPubDate.value = metadata?.pub_date || "";
-    els.entryStatus.value = els.confirmStatus.value || "unread";
-    els.entryShelf.value = els.confirmShelf.value || "";
+    els.entryStatus.value = metadata ? (els.confirmStatus.value || "unread") : "unread";
+    const shelfVal = prefillShelf !== undefined ? prefillShelf : getDefaultShelf();
+    const ownerVal = prefillOwner !== undefined ? prefillOwner : getDefaultOwner();
+    populateOptionSelect(els.entryShelf, getOptionItems("shelf"), { currentValue: shelfVal || "" });
+    populateOptionSelect(els.entryOwner, getOptionItems("owner"), { currentValue: ownerVal || "" });
     els.entryTags.value = formatTagsInput(metadata?.tags);
-    els.entryNote.value = "";
+    els.entryNote.value = prefillNote || "";
     if (metadata) {
       state.entryExtraFields = {
         subtitle: metadata.subtitle,
@@ -961,12 +1604,26 @@ function openEntryModal({ book = null, metadata = null, prefillIsbn = "" } = {})
   openModal(els.entryModal);
 }
 
-function openDetailModal(book) {
-  state.detailBook = book;
+function renderDetailHeaderBadges(book) {
+  const container = document.getElementById("detail-header-badges");
+  if (!container) return;
   const ratingHtml = book.douban_rating != null
     ? `<span class="badge badge-gold">豆瓣 ${escapeHtml(book.douban_rating.toFixed(1))}</span>`
     : "";
   const sourceLabel = SOURCE_LABELS[book.source] || book.source;
+  container.innerHTML = `
+    <span class="badge badge-muted">来源：${escapeHtml(sourceLabel)}</span>
+    ${ratingHtml}
+    ${book.shelf ? `<span class="badge badge-accent">书架：${escapeHtml(book.shelf)}</span>` : ""}
+    ${book.owner ? `<span class="badge badge-owner">主人：${escapeHtml(book.owner)}</span>` : ""}
+  `;
+}
+
+function openDetailModal(book) {
+  const sessionSeq = ++state.detailSessionSeq;
+  state.detailBook = book;
+  const isSameDetail = () =>
+    state.detailSessionSeq === sessionSeq && state.detailBook?.id === book.id;
 
   els.detailBody.innerHTML = `
     <div class="detail-top">
@@ -979,11 +1636,7 @@ function openDetailModal(book) {
         <p class="meta-line">出版：${escapeHtml([book.publisher, book.pub_date].filter(Boolean).join(" · ") || "未知")}</p>
         <p class="meta-line">ISBN：${escapeHtml(book.isbn)}</p>
         ${book.pages || book.price ? `<p class="meta-line">${escapeHtml([book.pages ? `${book.pages}页` : "", book.price || ""].filter(Boolean).join(" · "))}</p>` : ""}
-        <div class="book-badges">
-          <span class="badge badge-muted">来源：${escapeHtml(sourceLabel)}</span>
-          ${ratingHtml}
-          ${book.shelf ? `<span class="badge badge-accent">${escapeHtml(book.shelf)}</span>` : ""}
-        </div>
+        <div class="book-badges" id="detail-header-badges"></div>
       </div>
     </div>
 
@@ -998,7 +1651,11 @@ function openDetailModal(book) {
       </label>
       <label class="field">
         <span>书架位置</span>
-        <input id="detail-shelf-input" type="text" list="shelf-options" value="${escapeHtml(book.shelf || "")}" placeholder="未设置">
+        <select id="detail-shelf-select"></select>
+      </label>
+      <label class="field">
+        <span>主人 / 购买人</span>
+        <select id="detail-owner-select"></select>
       </label>
     </div>
 
@@ -1007,6 +1664,7 @@ function openDetailModal(book) {
     ${book.description ? `<div class="detail-section"><strong>简介</strong><p>${escapeHtml(book.description)}</p></div>` : ""}
   `;
   attachCoverFallbacks(els.detailBody);
+  renderDetailHeaderBadges(book);
 
   els.detailBody.querySelectorAll("[data-filter-tag]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1037,31 +1695,59 @@ function openDetailModal(book) {
   statusSelect?.addEventListener("change", async () => {
     try {
       const updated = await updateBook(book.id, { status: statusSelect.value });
-      state.detailBook = updated;
+      if (!isSameDetail()) return;
+      state.detailBook = { ...state.detailBook, status: updated.status, updated_at: updated.updated_at };
       showToast("状态已更新");
       refreshBooks();
     } catch (err) {
+      if (!isSameDetail()) return;
       showToast(`更新失败：${err.message}`);
-      statusSelect.value = book.status;
+      statusSelect.value = state.detailBook?.status || book.status;
     }
   });
 
-  const shelfInput = document.getElementById("detail-shelf-input");
-  shelfInput?.addEventListener("change", async () => {
+  const shelfSelect = document.getElementById("detail-shelf-select");
+  populateOptionSelect(shelfSelect, getOptionItems("shelf"), { currentValue: book.shelf || "" });
+  shelfSelect?.addEventListener("change", async () => {
     try {
-      const updated = await updateBook(book.id, { shelf: shelfInput.value.trim() || null });
-      state.detailBook = updated;
+      const updated = await updateBook(book.id, { shelf: shelfSelect.value || null });
+      if (!isSameDetail()) return;
+      state.detailBook = { ...state.detailBook, shelf: updated.shelf, updated_at: updated.updated_at };
+      renderDetailHeaderBadges(state.detailBook);
       showToast("书架位置已更新");
       refreshBooks();
+      refreshOptions();
+      refreshUnresolved();
     } catch (err) {
+      if (!isSameDetail()) return;
       showToast(`更新失败：${err.message}`);
+      shelfSelect.value = state.detailBook?.shelf || "";
+    }
+  });
+
+  const ownerSelect = document.getElementById("detail-owner-select");
+  populateOptionSelect(ownerSelect, getOptionItems("owner"), { currentValue: book.owner || "" });
+  ownerSelect?.addEventListener("change", async () => {
+    try {
+      const updated = await updateBook(book.id, { owner: ownerSelect.value || null });
+      if (!isSameDetail()) return;
+      state.detailBook = { ...state.detailBook, owner: updated.owner, updated_at: updated.updated_at };
+      renderDetailHeaderBadges(state.detailBook);
+      showToast("主人已更新");
+      refreshBooks();
+      refreshOptions();
+      refreshUnresolved();
+    } catch (err) {
+      if (!isSameDetail()) return;
+      showToast(`更新失败：${err.message}`);
+      ownerSelect.value = state.detailBook?.owner || "";
     }
   });
 
   openModal(els.detailModal);
 }
 
-async function saveMetadataToLibrary(metadata, status, shelf, tags) {
+async function saveMetadataToLibrary(metadata, status, shelf, owner, tags) {
   const payload = {
     isbn: metadata.isbn,
     title: metadata.title,
@@ -1078,9 +1764,14 @@ async function saveMetadataToLibrary(metadata, status, shelf, tags) {
     cover_url: metadata.cover_url,
     source: metadata.source || "manual",
     status,
-    shelf: shelf || null,
     tags: tags ?? metadata.tags ?? [],
   };
+  if (shelf !== undefined) {
+    payload.shelf = shelf || null;
+  }
+  if (owner !== undefined) {
+    payload.owner = owner || null;
+  }
   return createBook(payload);
 }
 
@@ -1234,7 +1925,8 @@ async function processLookupItem(item) {
           const saved = await saveMetadataToLibrary(
             res.metadata,
             els.confirmStatus.value || "unread",
-            els.confirmShelf.value.trim(),
+            undefined,
+            undefined,
             res.metadata.tags || []
           );
           showToast(`已入库：${saved.title}`);
@@ -1245,6 +1937,7 @@ async function processLookupItem(item) {
             book: saved,
           });
           refreshBooks();
+          refreshOptions();
           refreshUnresolved();
         } catch (saveErr) {
           if (saveErr.status === 409 && saveErr.data?.existing_book) {
@@ -1405,7 +2098,8 @@ function bindEvents() {
           cover_url: metadata.cover_url,
           source: metadata.source || "manual",
           status: els.confirmStatus.value || existingBook?.status || "unread",
-          shelf: els.confirmShelf.value.trim() || null,
+          shelf: els.confirmShelf.value || null,
+          owner: els.confirmOwner.value || null,
           tags: mergedTags,
         });
         if (isStillCurrent()) {
@@ -1413,6 +2107,7 @@ function bindEvents() {
         }
         showToast(`已回填补全：${res.book?.title || metadata.title}`);
         refreshBooks();
+        refreshOptions();
         refreshUnresolved();
         return;
       }
@@ -1420,7 +2115,8 @@ function bindEvents() {
       const saved = await saveMetadataToLibrary(
         metadata,
         els.confirmStatus.value,
-        els.confirmShelf.value.trim(),
+        els.confirmShelf.value || null,
+        els.confirmOwner.value || null,
         parseTagsInput(els.confirmTags.value)
       );
       if (isStillCurrent()) {
@@ -1434,6 +2130,7 @@ function bindEvents() {
         book: saved,
       });
       refreshBooks();
+      refreshOptions();
       refreshUnresolved();
     } catch (err) {
       if (err.status === 409 && err.data?.existing_book) {
@@ -1456,9 +2153,15 @@ function bindEvents() {
   els.btnConfirmEdit.addEventListener("click", () => {
     const metadata = state.pendingMetadata;
     const editedTags = parseTagsInput(els.confirmTags.value);
+    const chosenShelf = els.confirmShelf.value || "";
+    const chosenOwner = els.confirmOwner.value || "";
     closeModal(els.confirmModal);
     if (metadata) {
-      openEntryModal({ metadata: { ...metadata, tags: editedTags } });
+      openEntryModal({
+        metadata: { ...metadata, tags: editedTags },
+        prefillShelf: chosenShelf,
+        prefillOwner: chosenOwner,
+      });
     }
   });
 
@@ -1480,7 +2183,8 @@ function bindEvents() {
       publisher: els.entryPublisher.value.trim() || null,
       pub_date: els.entryPubDate.value.trim() || null,
       status: els.entryStatus.value,
-      shelf: els.entryShelf.value.trim() || null,
+      shelf: els.entryShelf.value || null,
+      owner: els.entryOwner.value || null,
       tags: parseTagsInput(els.entryTags.value),
       note: els.entryNote.value.trim() || null,
     };
@@ -1516,6 +2220,7 @@ function bindEvents() {
         });
       }
       refreshBooks();
+      refreshOptions();
       refreshUnresolved();
     } catch (err) {
       els.entryError.textContent = err.message;
@@ -1537,13 +2242,14 @@ function bindEvents() {
       return;
     }
 
-    const shelf = els.unresolvedShelf.value.trim() || null;
+    const shelf = els.unresolvedShelf.value || null;
+    const owner = els.unresolvedOwner.value || null;
     const note = els.unresolvedNote.value.trim() || null;
     setUnresolvedActionsDisabled(true);
     try {
       if (ctx.mode === "edit" && ctx.item) {
         if (ctx.item.book_id) {
-          await updateUnresolved(ctx.item.id, { title, shelf, note });
+          await updateUnresolved(ctx.item.id, { title, shelf, owner, note });
           if (state.unresolvedContext === ctx) {
             closeModal(els.unresolvedModal);
           }
@@ -1552,6 +2258,7 @@ function bindEvents() {
           const res = await attachBookToUnresolved(ctx.item.id, {
             title,
             shelf,
+            owner,
             note,
             status: "unread",
           });
@@ -1570,6 +2277,7 @@ function bindEvents() {
           raw_isbn: ctx.rawIsbn,
           title,
           shelf,
+          owner,
           note,
           status: "unread",
           provider_errors: ctx.providerErrors || [],
@@ -1596,6 +2304,7 @@ function bindEvents() {
         }
       }
       refreshBooks();
+      refreshOptions();
       refreshUnresolved();
     } catch (err) {
       if (state.unresolvedContext === ctx) {
@@ -1617,12 +2326,13 @@ function bindEvents() {
     els.unresolvedError.classList.add("is-hidden");
 
     const title = els.unresolvedTitle.value.trim() || null;
-    const shelf = els.unresolvedShelf.value.trim() || null;
+    const shelf = els.unresolvedShelf.value || null;
+    const owner = els.unresolvedOwner.value || null;
     const note = els.unresolvedNote.value.trim() || null;
     setUnresolvedActionsDisabled(true);
     try {
       if (ctx.mode === "edit" && ctx.item) {
-        await updateUnresolved(ctx.item.id, { title, shelf, note });
+        await updateUnresolved(ctx.item.id, { title, shelf, owner, note });
         if (state.unresolvedContext === ctx) {
           closeModal(els.unresolvedModal);
         }
@@ -1633,6 +2343,7 @@ function bindEvents() {
           raw_isbn: ctx.rawIsbn,
           title,
           shelf,
+          owner,
           note,
           provider_errors: ctx.providerErrors || [],
           add_to_library: false,
@@ -1686,13 +2397,17 @@ function bindEvents() {
   els.btnUnresolvedFullManual.addEventListener("click", () => {
     const ctx = state.unresolvedContext;
     const title = els.unresolvedTitle.value.trim();
-    const shelf = els.unresolvedShelf.value.trim();
+    const shelf = els.unresolvedShelf.value || "";
+    const owner = els.unresolvedOwner.value || "";
     const note = els.unresolvedNote.value.trim();
     closeModal(els.unresolvedModal);
-    openEntryModal({ prefillIsbn: ctx?.isbn || "" });
+    openEntryModal({
+      prefillIsbn: ctx?.isbn || "",
+      prefillShelf: shelf,
+      prefillOwner: owner,
+      prefillNote: note,
+    });
     if (title) els.entryBookTitle.value = title;
-    if (shelf) els.entryShelf.value = shelf;
-    if (note) els.entryNote.value = note;
   });
 
   els.btnDetailRetry.addEventListener("click", () => {
@@ -1722,6 +2437,7 @@ function bindEvents() {
       closeModal(els.detailModal);
       showToast("已删除");
       refreshBooks();
+      refreshOptions();
       refreshUnresolved();
     } catch (err) {
       showToast(`删除失败：${err.message}`);
@@ -1739,9 +2455,103 @@ function bindEvents() {
     refreshBooks();
   });
 
+  els.ownerFilter.addEventListener("change", () => {
+    state.filterOwner = els.ownerFilter.value;
+    refreshBooks();
+  });
+
   els.tagFilter.addEventListener("change", () => {
     state.filterTag = els.tagFilter.value;
     refreshBooks();
+  });
+
+  els.btnToggleBatch.addEventListener("click", () => {
+    setBatchMode(!state.batchMode);
+  });
+
+  els.btnBatchSelectAll.addEventListener("click", () => {
+    for (const book of state.books) {
+      state.selectedBookIds.add(book.id);
+    }
+    state.lastClickedBookIndex = null;
+    syncBatchCardClasses();
+    updateBatchUI();
+  });
+
+  els.btnBatchInvert.addEventListener("click", () => {
+    for (const book of state.books) {
+      if (state.selectedBookIds.has(book.id)) {
+        state.selectedBookIds.delete(book.id);
+      } else {
+        state.selectedBookIds.add(book.id);
+      }
+    }
+    state.lastClickedBookIndex = null;
+    syncBatchCardClasses();
+    updateBatchUI();
+  });
+
+  els.btnBatchClear.addEventListener("click", () => {
+    state.selectedBookIds.clear();
+    state.lastClickedBookIndex = null;
+    syncBatchCardClasses();
+    updateBatchUI();
+  });
+
+  els.btnBatchExit.addEventListener("click", () => {
+    setBatchMode(false);
+  });
+
+  els.batchShelfSelect.addEventListener("change", () => updateBatchUI());
+  els.batchOwnerSelect.addEventListener("change", () => updateBatchUI());
+  els.btnBatchApply.addEventListener("click", () => applyBatchUpdate());
+
+  els.addShelfForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submitBtn = els.addShelfForm.querySelector('button[type="submit"]');
+    if (submitBtn?.disabled) return;
+    const name = els.newShelfInput.value.trim();
+    if (!name) {
+      els.newShelfInput.focus();
+      return;
+    }
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await createOption({ category: "shelf", name, is_default: false });
+      if (els.newShelfInput.value.trim() === name) {
+        els.newShelfInput.value = "";
+      }
+      showToast(`已添加书架「${name}」`);
+      await Promise.all([refreshOptions(), refreshBooks()]);
+    } catch (err) {
+      showToast(`添加失败：${err.message}`);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  els.addOwnerForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submitBtn = els.addOwnerForm.querySelector('button[type="submit"]');
+    if (submitBtn?.disabled) return;
+    const name = els.newOwnerInput.value.trim();
+    if (!name) {
+      els.newOwnerInput.focus();
+      return;
+    }
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await createOption({ category: "owner", name, is_default: false });
+      if (els.newOwnerInput.value.trim() === name) {
+        els.newOwnerInput.value = "";
+      }
+      showToast(`已添加主人「${name}」`);
+      await Promise.all([refreshOptions(), refreshBooks()]);
+    } catch (err) {
+      showToast(`添加失败：${err.message}`);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 
   els.statusChips.forEach((chip) => {
@@ -1775,5 +2585,6 @@ function bindEvents() {
 }
 
 bindEvents();
+refreshOptions();
 refreshBooks();
 refreshUnresolved();
