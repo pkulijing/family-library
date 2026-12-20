@@ -1,5 +1,8 @@
 export function normalizeIsbn(raw) {
-  return String(raw ?? "").replace(/[\s-]+/g, "").toUpperCase();
+  return String(raw ?? "")
+    .replace(/^\s*isbn(?:[-\s]?(?:10|13))?\s*[:：]?\s*/i, "")
+    .replace(/[\s-]+/g, "")
+    .toUpperCase();
 }
 
 function isbn10CheckDigit(firstNine) {
@@ -46,6 +49,18 @@ export function isbn10ToIsbn13(raw) {
   }
   const prefix = `978${norm.slice(0, 9)}`;
   return prefix + isbn13CheckDigit(prefix);
+}
+
+export function isbn13ToIsbn10(raw) {
+  const norm = normalizeIsbn(raw);
+  if (isValidIsbn10(norm)) {
+    return norm;
+  }
+  if (isValidIsbn13(norm) && norm.startsWith("978")) {
+    const body = norm.slice(3, 12);
+    return body + isbn10CheckDigit(body);
+  }
+  return null;
 }
 
 export function canonicalizeIsbn(raw) {

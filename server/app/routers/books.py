@@ -7,7 +7,14 @@ from fastapi.responses import JSONResponse
 
 from ..db import DuplicateIsbnError
 from ..isbn import InvalidIsbnError, canonicalize_isbn
-from ..models import BookCreate, BookOut, BookUpdate, ReadingStatus, row_to_book_out
+from ..models import (
+    BookCreate,
+    BookOut,
+    BookUpdate,
+    ReadingStatus,
+    row_to_book_out,
+    row_to_unresolved_out,
+)
 
 router = APIRouter(prefix="/api", tags=["books"])
 
@@ -69,12 +76,19 @@ async def create_book(payload: BookCreate, request: Request) -> BookOut | JSONRe
             },
         )
 
+    if record["source"] != "manual":
+        repo.mark_unresolved_resolved_by_isbn(isbn, book_id=created["id"])
+    else:
+        repo.link_unresolved_book_by_isbn(isbn, book_id=created["id"])
+
     if payload.cover_url:
         cover_file = await cover_store.download_and_save(isbn, payload.cover_url)
         if cover_file:
             updated = repo.set_cover_file(created["id"], cover_file)
             if updated is not None:
                 created = updated
+            else:
+                cover_store.remove(cover_file)
 
     return row_to_book_out(created)
 
@@ -113,10 +127,13 @@ def delete_book(book_id: int, request: Request) -> Response:
 def export_books(request: Request) -> JSONResponse:
     rows = request.app.state.repo.list_books()
     books = [row_to_book_out(row).model_dump() for row in rows]
+    unresolved_rows = request.app.state.repo.list_unresolved(status="all")
+    unresolved = [row_to_unresolved_out(row).model_dump() for row in unresolved_rows]
     payload = {
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "count": len(books),
         "books": books,
+        "unresolved": unresolved,
     }
     return JSONResponse(
         content=payload,

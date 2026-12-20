@@ -19,6 +19,7 @@
       <nav class="desktop-nav" aria-label="主导航">
         <button type="button" class="nav-btn is-active" data-tab="scan">扫码录入</button>
         <button type="button" class="nav-btn" data-tab="shelf">我的书库 <span class="count-pill" id="header-count">0</span></button>
+        <button type="button" class="nav-btn" data-tab="pending">待补全 <span class="count-pill" id="header-pending-count">0</span></button>
       </nav>
     </div>
   </header>
@@ -69,12 +70,14 @@
             type="text"
             inputmode="text"
             autocomplete="off"
-            placeholder="输入 ISBN（支持扫码枪回车）"
+            placeholder="输入 10/13 位 ISBN（支持扫码枪回车）"
           >
           <button type="submit" id="btn-lookup-isbn" class="btn btn-primary">查询</button>
           <button type="button" id="btn-open-manual" class="btn btn-ghost">手动录入</button>
         </form>
       </div>
+
+      <div id="scan-queue-bar" class="queue-bar is-hidden" aria-live="polite"></div>
 
       <div id="scan-status" class="scan-status is-hidden" aria-live="polite"></div>
 
@@ -119,6 +122,39 @@
         <button type="button" id="btn-empty-go-scan" class="btn btn-primary">去扫码</button>
       </div>
     </section>
+
+    <!-- 待补全 ISBN Tab -->
+    <section id="tab-pending" class="tab-panel" aria-label="待补全 ISBN">
+      <div class="shelf-toolbar">
+        <div class="shelf-header-row">
+          <div>
+            <h1>待补全 ISBN</h1>
+            <p class="subtitle">共 <strong id="pending-total">0</strong> 条记录，可稍后重查或导出批量处理</p>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" id="btn-copy-pending-isbns" class="btn btn-secondary">复制全部 ISBN</button>
+            <a id="btn-export-pending-txt" class="btn btn-secondary" href="/api/unresolved/export?status=pending&amp;format=txt" download="unresolved-isbns.txt">导出 TXT</a>
+            <a id="btn-export-pending-json" class="btn btn-secondary" href="/api/unresolved/export?status=pending&amp;format=json" download="unresolved-isbns.json">导出 JSON</a>
+          </div>
+        </div>
+
+        <div class="pending-search-row">
+          <input id="pending-search-input" type="search" placeholder="搜索 ISBN、书名、书架或备注...">
+        </div>
+
+        <div id="pending-status-chips" class="chip-row" role="group" aria-label="待补全状态筛选">
+          <button type="button" class="chip is-active" data-pending-status="pending">待补全</button>
+          <button type="button" class="chip" data-pending-status="resolved">已解决</button>
+          <button type="button" class="chip" data-pending-status="all">全部</button>
+        </div>
+      </div>
+
+      <div id="pending-list" class="pending-list"></div>
+      <div id="pending-empty" class="empty-state is-hidden">
+        <p class="empty-title">暂无待补全记录</p>
+        <p class="subtitle">当扫码或输入的 ISBN 暂未查到书目时，会记录在这里方便后续补全</p>
+      </div>
+    </section>
   </main>
 
   <nav class="mobile-nav" aria-label="底部导航">
@@ -135,6 +171,14 @@
         <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
       </svg>
       <span>我的书库</span>
+    </button>
+    <button type="button" class="mobile-nav-btn" data-tab="pending">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M12 8v4M12 16h.01"/>
+      </svg>
+      <span>待补全</span>
+      <span class="mobile-nav-badge is-hidden" id="mobile-pending-count">0</span>
     </button>
   </nav>
 
@@ -251,10 +295,46 @@
       </div>
       <div id="detail-body"></div>
       <div class="modal-actions">
+        <button type="button" id="btn-detail-retry" class="btn btn-primary is-hidden">重新查询补全</button>
         <button type="button" id="btn-detail-edit" class="btn btn-secondary">编辑</button>
         <a id="btn-detail-douban" class="btn btn-ghost is-hidden" target="_blank" rel="noopener noreferrer">豆瓣页面</a>
         <button type="button" id="btn-detail-delete" class="btn btn-danger">删除</button>
       </div>
+    </div>
+  </div>
+
+  <!-- 未查到 ISBN 兜底弹层 -->
+  <div id="unresolved-modal" class="modal is-hidden" role="dialog" aria-modal="true" aria-labelledby="unresolved-modal-title">
+    <div class="modal-backdrop" data-close-modal="unresolved-modal"></div>
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h2 id="unresolved-modal-title">未查到书目 · 兜底记录</h2>
+        <button type="button" class="icon-close" data-close-modal="unresolved-modal" aria-label="关闭">&times;</button>
+      </div>
+      <div id="unresolved-summary" class="unresolved-summary"></div>
+      <form id="unresolved-form" class="entry-form" novalidate>
+        <div class="form-grid">
+          <label class="field field-full">
+            <span>书名（带书名入库时必填）</span>
+            <input id="unresolved-title" type="text" placeholder="先记个书名，后续再补全出版社、封面等信息">
+          </label>
+          <label class="field field-full">
+            <span>书架位置（可选）</span>
+            <input id="unresolved-shelf" type="text" list="shelf-options" placeholder="例如：客厅书柜-3层">
+          </label>
+          <label class="field field-full">
+            <span>备注（可选）</span>
+            <textarea id="unresolved-note" rows="2" placeholder="例如：影印版老书、旧版 10 位 ISBN"></textarea>
+          </label>
+        </div>
+        <div id="unresolved-error" class="inline-alert is-hidden" role="alert"></div>
+        <div class="modal-actions">
+          <button type="submit" id="btn-unresolved-save-book" class="btn btn-primary">带书名入库并记入待补全</button>
+          <button type="button" id="btn-unresolved-record-only" class="btn btn-secondary">仅记下 ISBN，稍后处理</button>
+          <button type="button" id="btn-unresolved-full-manual" class="btn btn-ghost">填写完整书目</button>
+          <button type="button" class="btn btn-ghost" data-close-modal="unresolved-modal">取消</button>
+        </div>
+      </form>
     </div>
   </div>
 

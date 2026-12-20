@@ -33,6 +33,11 @@ export async function listBooks({ q = "", status = "", shelf = "", tag = "" } = 
   return parseJsonOrThrow(resp);
 }
 
+export async function getBook(id) {
+  const resp = await fetch(`/api/books/${encodeURIComponent(id)}`);
+  return parseJsonOrThrow(resp);
+}
+
 export async function createBook(payload) {
   const resp = await fetch("/api/books", {
     method: "POST",
@@ -58,6 +63,65 @@ export async function deleteBook(id) {
   if (!resp.ok) {
     await parseJsonOrThrow(resp);
   }
+}
+
+export async function listUnresolved({ status = "pending", q = "" } = {}) {
+  const params = new URLSearchParams();
+  if (status) params.set("status", status);
+  if (q.trim()) params.set("q", q.trim());
+  const query = params.toString();
+  const resp = await fetch(`/api/unresolved${query ? `?${query}` : ""}`);
+  return parseJsonOrThrow(resp);
+}
+
+export async function recordUnresolved(payload) {
+  const resp = await fetch("/api/unresolved", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(resp);
+}
+
+export async function updateUnresolved(id, patch) {
+  const resp = await fetch(`/api/unresolved/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return parseJsonOrThrow(resp);
+}
+
+export async function retryUnresolved(id) {
+  const resp = await fetch(`/api/unresolved/${encodeURIComponent(id)}/retry`, {
+    method: "POST",
+  });
+  return parseJsonOrThrow(resp);
+}
+
+export async function enrichUnresolved(id, payload) {
+  const resp = await fetch(`/api/unresolved/${encodeURIComponent(id)}/enrich`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow(resp);
+}
+
+export async function deleteUnresolved(id) {
+  const resp = await fetch(`/api/unresolved/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!resp.ok) {
+    await parseJsonOrThrow(resp);
+  }
+}
+
+export function unresolvedExportUrl({ status = "pending", format = "json" } = {}) {
+  const params = new URLSearchParams();
+  params.set("status", status || "pending");
+  params.set("format", format || "json");
+  return `/api/unresolved/export?${params.toString()}`;
 }
 
 export function exportUrl() {

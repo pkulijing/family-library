@@ -2,13 +2,22 @@ from __future__ import annotations
 
 import httpx
 
+from ...isbn import isbn13_to_isbn10
 from .base import BookMetadata, ProviderError
 
 _USER_AGENT = "family-library/0.2"
 
 
 def parse_openlibrary_json(payload: dict, isbn: str) -> BookMetadata | None:
+    matched_isbn = isbn
     entry = payload.get(f"ISBN:{isbn}")
+    if not isinstance(entry, dict):
+        isbn10 = isbn13_to_isbn10(isbn)
+        if isbn10:
+            candidate = payload.get(f"ISBN:{isbn10}")
+            if isinstance(candidate, dict):
+                entry = candidate
+                matched_isbn = isbn10
     if not isinstance(entry, dict):
         return None
     title = (entry.get("title") or "").strip()
@@ -33,7 +42,7 @@ def parse_openlibrary_json(payload: dict, isbn: str) -> BookMetadata | None:
     cover_url = (
         cover_obj.get("large")
         or cover_obj.get("medium")
-        or f"https://covers.openlibrary.org/b/isbn/{isbn}-L.jpg?default=false"
+        or f"https://covers.openlibrary.org/b/isbn/{matched_isbn}-L.jpg?default=false"
     )
 
     pages = entry.get("number_of_pages")
@@ -72,9 +81,11 @@ class OpenLibraryProvider:
         self._client = client
 
     async def fetch_by_isbn(self, isbn: str) -> BookMetadata | None:
+        isbn10 = isbn13_to_isbn10(isbn)
+        bibkeys = f"ISBN:{isbn},ISBN:{isbn10}" if isbn10 else f"ISBN:{isbn}"
         url = (
             f"https://openlibrary.org/api/books"
-            f"?bibkeys=ISBN:{isbn}&format=json&jscmd=data"
+            f"?bibkeys={bibkeys}&format=json&jscmd=data"
         )
         resp = await self._client.get(
             url,

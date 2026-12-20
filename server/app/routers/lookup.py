@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
-from ..isbn import InvalidIsbnError, canonicalize_isbn
-from ..models import BookMetadataOut, LookupResponse, row_to_book_out
+from ..isbn import InvalidIsbnError, canonicalize_isbn, isbn13_to_isbn10
+from ..models import BookMetadataOut, LookupResponse, row_to_book_out, row_to_unresolved_out
 from ..services.cover_store import DisallowedCoverHostError
 
 router = APIRouter(prefix="/api", tags=["lookup"])
@@ -16,27 +16,41 @@ async def lookup_isbn(raw_isbn: str, request: Request) -> LookupResponse:
     except InvalidIsbnError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    cleaned_raw = raw_isbn.strip()
+    isbn10 = isbn13_to_isbn10(isbn)
     repo = request.app.state.repo
     existing = repo.find_by_isbn(isbn)
     if existing is not None:
         return LookupResponse(
             status="already_exists",
             isbn=isbn,
+            raw_isbn=cleaned_raw,
+            isbn10=isbn10,
             book=row_to_book_out(existing),
         )
 
     chain = request.app.state.provider_chain
     metadata, errors = await chain.lookup(isbn)
     if metadata is None:
+        existing_unresolved = repo.find_unresolved_by_isbn(isbn)
         return LookupResponse(
             status="not_found",
             isbn=isbn,
+            raw_isbn=cleaned_raw,
+            isbn10=isbn10,
+            unresolved=(
+                row_to_unresolved_out(existing_unresolved)
+                if existing_unresolved is not None
+                else None
+            ),
             provider_errors=errors,
         )
 
     return LookupResponse(
         status="fetched",
         isbn=isbn,
+        raw_isbn=cleaned_raw,
+        isbn10=isbn10,
         metadata=BookMetadataOut(
             isbn=metadata.isbn,
             title=metadata.title,

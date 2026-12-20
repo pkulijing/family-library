@@ -192,3 +192,342 @@ def test_cover_proxy_ssrf_allowlist(tmp_path):
         ]:
             resp = client.get("/api/cover-proxy", params={"url": bad_url})
             assert resp.status_code == 400, bad_url
+
+
+def test_unresolved_lifecycle_retry_enrich_and_export(tmp_path):
+    client, provider, _ = _make_client(tmp_path)
+    with client:
+        # 1. Lookup 10-digit ISBN -> not_found with canonical isbn, isbn10, raw_isbn
+        raw = "0-13-110362-8"
+        nf = client.get(f"/api/lookup/{raw}")
+        assert nf.status_code == 200
+        nf_data = nf.json()
+        assert nf_data["status"] == "not_found"
+        assert nf_data["isbn"] == "9780131103627"
+        assert nf_data["isbn10"] == "0131103628"
+        assert nf_data["raw_isbn"] == raw
+        assert nf_data["unresolved"] is None
+
+        # 2. Record-only (no title required)
+        rec_only = client.post(
+            "/api/unresolved",
+            json={
+                "isbn": raw,
+                "raw_isbn": raw,
+                "provider_errors": ["openlibrary: 404"],
+                "add_to_library": False,
+            },
+        )
+        assert rec_only.status_code == 201
+        assert rec_only.json()["book"] is None
+        item_id = rec_only.json()["item"]["id"]
+        assert rec_only.json()["item"]["attempts"] == 1
+        assert rec_only.json()["item"]["raw_isbn"] == raw
+
+        # add_to_library=True requires title
+        bad_add = client.post(
+            "/api/unresolved",
+            json={"isbn": raw, "add_to_library": True, "title": "  "},
+        )
+        assert bad_add.status_code == 400
+
+        # 3. Record with title + add_to_library=True creates manual book & links book_id
+        with_book = client.post(
+            "/api/unresolved",
+            json={
+                "isbn": raw,
+                "raw_isbn": raw,
+                "title": "C语言影印旧版",
+                "shelf": "书房上层",
+                "note": "先占位",
+                "status": "reading",
+                "add_to_library": True,
+            },
+        )
+        assert with_book.status_code == 201
+        linked_book = with_book.json()["book"]
+        assert linked_book is not None
+        assert linked_book["source"] == "manual"
+        assert linked_book["status"] == "reading"
+        assert with_book.json()["item"]["id"] == item_id
+        assert with_book.json()["item"]["book_id"] == linked_book["id"]
+        assert with_book.json()["item"]["attempts"] == 2
+
+        # 4. Regular lookup returns already_exists, while retry STILL queries provider
+        provider.calls.clear()
+        again = client.get(f"/api/lookup/{raw}")
+        assert again.status_code == 200
+        assert again.json()["status"] == "already_exists"
+        assert provider.calls == []
+
+        retry_miss = client.post(f"/api/unresolved/{item_id}/retry")
+        assert retry_miss.status_code == 200
+        assert retry_miss.json()["found"] is False
+        assert retry_miss.json()["item"]["attempts"] == 3
+        assert provider.calls == ["9780131103627"]
+
+        # 5. Export JSON and TXT (must not be shadowed by /{item_id})
+        exp_json = client.get("/api/unresolved/export", params={"status": "pending", "format": "json"})
+        assert exp_json.status_code == 200
+        assert "attachment;" in exp_json.headers["content-disposition"]
+        assert exp_json.json()["count"] == 1
+        assert exp_json.json()["items"][0]["isbn"] == "9780131103627"
+
+        exp_txt = client.get("/api/unresolved/export", params={"status": "pending", "format": "txt"})
+        assert exp_txt.status_code == 200
+        assert "text/plain" in exp_txt.headers["content-type"]
+        lines = exp_txt.text.strip().splitlines()
+        assert lines[0] == "isbn13\tisbn10\traw_isbn\ttitle\tnote"
+        assert lines[1].startswith("9780131103627\t0131103628\t0-13-110362-8\tC语言影印旧版\t先占位")
+
+        # 6. Retry succeeds once provider has data, then enrich updates book & resolves item
+        provider.mapping["9780131103627"] = BookMetadata(
+            isbn="9780131103627",
+            title="The C Programming Language",
+            author="Kernighan & Ritchie",
+            publisher="Prentice Hall",
+            cover_url="https://covers.openlibrary.org/b/id/8231990-L.jpg",
+            tags=["C", "Programming"],
+            source="openlibrary",
+        )
+        retry_hit = client.post(f"/api/unresolved/{item_id}/retry")
+        assert retry_hit.status_code == 200
+        assert retry_hit.json()["found"] is True
+        assert retry_hit.json()["metadata"]["title"] == "The C Programming Language"
+        assert retry_hit.json()["existing_book"]["id"] == linked_book["id"]
+
+        enrich = client.post(
+            f"/api/unresolved/{item_id}/enrich",
+            json={
+                "title": "The C Programming Language",
+                "author": "Kernighan & Ritchie",
+                "publisher": "Prentice Hall",
+                "cover_url": "https://covers.openlibrary.org/b/id/8231990-L.jpg",
+                "tags": ["C", "Programming"],
+                "source": "openlibrary",
+            },
+        )
+        assert enrich.status_code == 200
+        enriched_book = enrich.json()["book"]
+        assert enriched_book["title"] == "The C Programming Language"
+        assert enriched_book["status"] == "reading"
+        assert enriched_book["shelf"] == "书房上层"
+        assert enriched_book["note"] == "先占位"
+        assert enriched_book["cover_local_url"] == "/covers/9780131103627.jpg"
+        assert enrich.json()["item"]["status"] == "resolved"
+
+        # Full library export includes unresolved items
+        full_export = client.get("/api/export")
+        assert full_export.status_code == 200
+        assert full_export.json()["count"] == 1
+        assert len(full_export.json()["unresolved"]) == 1
+
+        # 7. Deleting unresolved record keeps the linked book intact
+        del_unres = client.delete(f"/api/unresolved/{item_id}")
+        assert del_unres.status_code == 204
+        assert client.get(f"/api/books/{linked_book['id']}").status_code == 200
+
+        # 8. Adding a non-manual book auto-resolves a pending unresolved record
+        other_isbn = "9787544291170"
+        rec_other = client.post("/api/unresolved", json={"isbn": other_isbn, "add_to_library": False})
+        assert rec_other.status_code == 201
+        other_unres_id = rec_other.json()["item"]["id"]
+        created_other = client.post(
+            "/api/books",
+            json={"isbn": other_isbn, "title": "百年孤独", "source": "douban"},
+        )
+        assert created_other.status_code == 201
+        listed_resolved = client.get("/api/unresolved", params={"status": "resolved"}).json()
+        assert [i["id"] for i in listed_resolved["items"]] == [other_unres_id]
+        assert listed_resolved["items"][0]["book_id"] == created_other.json()["id"]
+
+        # 9. Deleting the book clears unresolved.book_id cleanly
+        assert client.delete(f"/api/books/{created_other.json()['id']}").status_code == 204
+        after_book_del = client.get("/api/unresolved", params={"status": "resolved"}).json()
+        assert after_book_del["items"][0]["book_id"] is None
+
+
+def test_unresolved_review_regressions(tmp_path):
+    client, provider, _ = _make_client(tmp_path)
+    with client:
+        # Invalid ISBN -> 400; missing ID -> 404 across endpoints
+        assert client.post("/api/unresolved", json={"isbn": "bad"}).status_code == 400
+        assert client.patch("/api/unresolved/999", json={"title": "x"}).status_code == 404
+        assert client.post("/api/unresolved/999/retry").status_code == 404
+        assert client.post("/api/unresolved/999/enrich", json={"title": "x"}).status_code == 404
+        assert client.delete("/api/unresolved/999").status_code == 404
+
+        # 1. Omitting provider_errors on upsert must preserve previous errors
+        r1 = client.post(
+            "/api/unresolved",
+            json={
+                "isbn": "0-13-110362-8",
+                "raw_isbn": "0-13-110362-8",
+                "provider_errors": ["openlibrary: 404"],
+                "add_to_library": False,
+            },
+        )
+        assert r1.status_code == 201
+        item_id = r1.json()["item"]["id"]
+
+        r2 = client.post(
+            "/api/unresolved",
+            json={
+                "isbn": "0-13-110362-8",
+                "title": "占位书名",
+                "shelf": "A1",
+                "note": "含\t制表符\n换行",
+                "status": "reading",
+                "add_to_library": True,
+            },
+        )
+        assert r2.status_code == 201
+        assert r2.json()["item"]["provider_errors"] == ["openlibrary: 404"]
+        book_id = r2.json()["book"]["id"]
+
+        # TXT export sanitizes tabs & newlines so each record stays one line
+        txt = client.get("/api/unresolved/export", params={"format": "txt"}).text
+        txt_lines = txt.strip().splitlines()
+        assert len(txt_lines) == 2
+        assert "含 制表符 换行" in txt_lines[1]
+
+        # 2. Explicit status=null in PATCH returns 400 (not 500)
+        assert client.patch(f"/api/unresolved/{item_id}", json={"status": None}).status_code == 400
+
+        # PATCH partial update preserves untouched fields
+        patched = client.patch(f"/api/unresolved/{item_id}", json={"shelf": "B2"})
+        assert patched.status_code == 200
+        assert patched.json()["shelf"] == "B2"
+        assert patched.json()["title"] == "占位书名"
+
+        # 3. Enrich existing book preserves omitted/None fields, updates explicit status/shelf, handles blank source
+        client.patch(
+            f"/api/books/{book_id}",
+            json={"translator": "徐宝文", "price": "30.00", "description": "手动简介"},
+        )
+        enriched = client.post(
+            f"/api/unresolved/{item_id}/enrich",
+            json={
+                "title": "The C Programming Language",
+                "author": "K&R",
+                "translator": None,
+                "source": "   ",
+                "status": "read_keep",
+                "shelf": "客厅-2层",
+                "tags": ["C"],
+            },
+        )
+        assert enriched.status_code == 200
+        b = enriched.json()["book"]
+        assert b["translator"] == "徐宝文"
+        assert b["price"] == "30.00"
+        assert b["description"] == "手动简介"
+        assert b["source"] == "manual"
+        assert b["status"] == "read_keep"
+        assert b["shelf"] == "客厅-2层"
+
+        # 4. Enrich with existing_book=None creates book and inherits note/shelf/status
+        isbn2 = "9787544291170"
+        rec2 = client.post(
+            "/api/unresolved",
+            json={"isbn": isbn2, "note": "旧版影印", "shelf": "书房C", "add_to_library": False},
+        )
+        item2_id = rec2.json()["item"]["id"]
+        enr2 = client.post(
+            f"/api/unresolved/{item2_id}/enrich",
+            json={"title": "百年孤独", "source": "douban", "status": "collect"},
+        )
+        assert enr2.status_code == 200
+        b2 = enr2.json()["book"]
+        assert b2["title"] == "百年孤独"
+        assert b2["note"] == "旧版影印"
+        assert b2["shelf"] == "书房C"
+        assert b2["status"] == "collect"
+        assert enr2.json()["item"]["status"] == "resolved"
+
+        # 5. Manual book creation links book_id on existing pending item without resolving it
+        isbn3 = "9787302054900"
+        rec3 = client.post("/api/unresolved", json={"isbn": isbn3, "add_to_library": False})
+        item3_id = rec3.json()["item"]["id"]
+        manual_book = client.post(
+            "/api/books",
+            json={"isbn": isbn3, "title": "编译原理手录", "source": "manual"},
+        )
+        assert manual_book.status_code == 201
+        listed3 = client.get("/api/unresolved", params={"status": "pending"}).json()["items"]
+        match3 = [i for i in listed3 if i["id"] == item3_id][0]
+        assert match3["book_id"] == manual_book.json()["id"]
+        assert match3["status"] == "pending"
+
+        # 6. record_unresolved(add_to_library=True) syncing title when matching existing unlinked manual book
+        isbn4 = "9787111544937"
+        unres4 = client.post("/api/unresolved", json={"isbn": isbn4, "add_to_library": False}).json()["item"]
+        b4 = client.post("/api/books", json={"isbn": isbn4, "title": "老书A", "source": "manual"}).json()
+        sync4 = client.post(
+            "/api/unresolved",
+            json={"isbn": isbn4, "title": "新书名B", "add_to_library": True},
+        )
+        assert sync4.status_code == 201
+        assert sync4.json()["item"]["id"] == unres4["id"]
+        assert sync4.json()["item"]["title"] == "新书名B"
+        assert sync4.json()["book"]["id"] == b4["id"]
+        assert sync4.json()["book"]["title"] == "新书名B"
+
+        # Keep provider usage lint clean
+        assert provider.calls == []
+
+
+def test_retry_deleted_mid_lookup_and_enrich_orphan_cover_cleanup(tmp_path):
+    settings = Settings(data_dir=tmp_path)
+    stub_provider = _StubProvider()
+    stub_covers = _StubCoverStore(settings.covers_dir)
+    app = create_app(
+        settings=settings,
+        provider_chain=ProviderChain([stub_provider]),
+        cover_store=stub_covers,
+    )
+    client = TestClient(app)
+    with client:
+        repo = app.state.repo
+        rec = client.post(
+            "/api/unresolved",
+            json={"isbn": "9780131103627", "add_to_library": False},
+        ).json()["item"]
+
+        # Simulate record deleted during provider.fetch_by_isbn -> retry returns 404
+        orig_fetch = stub_provider.fetch_by_isbn
+
+        async def deleting_fetch(isbn: str):
+            repo.delete_unresolved(rec["id"])
+            return await orig_fetch(isbn)
+
+        stub_provider.fetch_by_isbn = deleting_fetch
+        assert client.post(f"/api/unresolved/{rec['id']}/retry").status_code == 404
+        stub_provider.fetch_by_isbn = orig_fetch
+
+        # Simulate book deleted during cover download in enrich -> orphan cover removed
+        rec2 = client.post(
+            "/api/unresolved",
+            json={"isbn": "9787544291170", "title": "百年孤独", "add_to_library": True},
+        ).json()
+        book2_id = rec2["book"]["id"]
+        item2_id = rec2["item"]["id"]
+        orig_dl = stub_covers.download_and_save
+
+        async def deleting_download(isbn: str, url: str):
+            filename = await orig_dl(isbn, url)
+            repo.delete(book2_id)
+            return filename
+
+        stub_covers.download_and_save = deleting_download
+        res = client.post(
+            f"/api/unresolved/{item2_id}/enrich",
+            json={
+                "title": "百年孤独",
+                "cover_url": "https://img3.doubanio.com/view/subject/l/public/s1.jpg",
+                "source": "douban",
+            },
+        )
+        assert res.status_code == 200
+        assert "9787544291170.jpg" in stub_covers.removed
+        assert not (settings.covers_dir / "9787544291170.jpg").exists()

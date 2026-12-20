@@ -460,6 +460,78 @@ textarea:focus {
   font-size: 0.88rem;
 }
 
+.queue-bar {
+  max-width: 720px;
+  margin: 12px auto 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.queue-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.queue-bar-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.queue-bar-title .queue-isbn {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.queue-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--text);
+}
+
+.queue-chip-remove {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.92rem;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.queue-chip-remove:hover {
+  color: var(--danger);
+}
+
 .scan-status {
   max-width: 720px;
   margin: 12px auto 0;
@@ -515,7 +587,96 @@ textarea:focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
+}
+
+.toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pending-search-row {
+  display: block;
+}
+
+.pending-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pending-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pending-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pending-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pending-isbn-line {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84rem;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.pending-meta-line {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.pending-reason {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--gold-soft);
+  color: #82561a;
+  font-size: 0.82rem;
+}
+
+.pending-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.unresolved-summary {
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.86rem;
+}
+
+.unresolved-summary .pending-reason {
+  margin-top: 4px;
 }
 
 .search-filter-row {
@@ -677,11 +838,12 @@ textarea:focus {
   backdrop-filter: blur(10px);
   border-top: 1px solid var(--border);
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
 }
 
 .mobile-nav-btn {
+  position: relative;
   appearance: none;
   border: none;
   background: transparent;
@@ -695,6 +857,22 @@ textarea:focus {
   align-items: center;
   gap: 2px;
   cursor: pointer;
+}
+
+.mobile-nav-badge {
+  position: absolute;
+  top: 2px;
+  right: calc(50% - 26px);
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--gold);
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: center;
 }
 
 .mobile-nav-btn.is-active {
@@ -883,5 +1061,25 @@ textarea:focus {
 
   .toggle-chip {
     margin-left: 0;
+  }
+
+  .toolbar-actions {
+    width: 100%;
+  }
+
+  .toolbar-actions .btn {
+    flex: 1 1 auto;
+    font-size: 0.84rem;
+    padding: 8px 10px;
+  }
+
+  .pending-actions .btn {
+    flex: 1 1 auto;
+    font-size: 0.84rem;
+    padding: 8px 10px;
+  }
+
+  .queue-bar-head {
+    align-items: flex-start;
   }
 }

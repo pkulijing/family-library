@@ -2,11 +2,20 @@ import {
   coverProxyUrl,
   createBook,
   deleteBook,
+  deleteUnresolved,
+  enrichUnresolved,
+  getBook,
   listBooks,
+  listUnresolved,
   lookupIsbn,
+  recordUnresolved,
+  retryUnresolved,
+  unresolvedExportUrl,
   updateBook,
+  updateUnresolved,
 } from "./api.js";
-import { canonicalizeIsbn } from "./isbn.js";
+import { canonicalizeIsbn, isbn13ToIsbn10 } from "./isbn.js";
+import { LookupQueue } from "./lookup_queue.js";
 import { IsbnScanner } from "./scanner.js";
 
 const STATUS_LABELS = {
@@ -34,22 +43,38 @@ const state = {
   filterShelf: "",
   filterTag: "",
   pendingMetadata: null,
+  pendingEnrichItem: null,
+  pendingEnrichBook: null,
+  unresolvedItems: [],
+  pendingByIsbn: new Map(),
+  pendingFilterStatus: "pending",
+  pendingFilterQ: "",
+  pendingSearchTimer: null,
+  unresolvedContext: null,
   editingBook: null,
   detailBook: null,
   entryExtraFields: null,
   resumeAfterModal: false,
-  lookupBusy: false,
+  inFlightRetryIds: new Set(),
+  unresolvedReqSeq: 0,
   searchTimer: null,
   toastTimer: null,
 };
+
+function isRetryBusy() {
+  return state.inFlightRetryIds.size > 0;
+}
 
 const els = {
   tabPanels: {
     scan: document.getElementById("tab-scan"),
     shelf: document.getElementById("tab-shelf"),
+    pending: document.getElementById("tab-pending"),
   },
   navButtons: document.querySelectorAll("[data-tab]"),
   headerCount: document.getElementById("header-count"),
+  headerPendingCount: document.getElementById("header-pending-count"),
+  mobilePendingCount: document.getElementById("mobile-pending-count"),
   shelfTotal: document.getElementById("shelf-total"),
   shelfFilter: document.getElementById("shelf-filter"),
   tagFilter: document.getElementById("tag-filter"),
@@ -59,6 +84,15 @@ const els = {
   bookGrid: document.getElementById("book-grid"),
   shelfEmpty: document.getElementById("shelf-empty"),
   btnEmptyGoScan: document.getElementById("btn-empty-go-scan"),
+
+  pendingTotal: document.getElementById("pending-total"),
+  btnCopyPendingIsbns: document.getElementById("btn-copy-pending-isbns"),
+  btnExportPendingTxt: document.getElementById("btn-export-pending-txt"),
+  btnExportPendingJson: document.getElementById("btn-export-pending-json"),
+  pendingSearchInput: document.getElementById("pending-search-input"),
+  pendingStatusChips: document.querySelectorAll("#pending-status-chips .chip"),
+  pendingList: document.getElementById("pending-list"),
+  pendingEmpty: document.getElementById("pending-empty"),
 
   viewfinderWrap: document.getElementById("viewfinder-wrap"),
   videoEl: document.getElementById("scanner-video"),
@@ -71,10 +105,12 @@ const els = {
   isbnInput: document.getElementById("isbn-input"),
   btnLookupIsbn: document.getElementById("btn-lookup-isbn"),
   btnOpenManual: document.getElementById("btn-open-manual"),
+  scanQueueBar: document.getElementById("scan-queue-bar"),
   scanStatus: document.getElementById("scan-status"),
   scanRecentCard: document.getElementById("scan-recent-card"),
 
   confirmModal: document.getElementById("confirm-modal"),
+  confirmTitle: document.getElementById("confirm-title"),
   confirmBody: document.getElementById("confirm-body"),
   confirmStatus: document.getElementById("confirm-status"),
   confirmShelf: document.getElementById("confirm-shelf"),
@@ -99,9 +135,22 @@ const els = {
 
   detailModal: document.getElementById("detail-modal"),
   detailBody: document.getElementById("detail-body"),
+  btnDetailRetry: document.getElementById("btn-detail-retry"),
   btnDetailEdit: document.getElementById("btn-detail-edit"),
   btnDetailDouban: document.getElementById("btn-detail-douban"),
   btnDetailDelete: document.getElementById("btn-detail-delete"),
+
+  unresolvedModal: document.getElementById("unresolved-modal"),
+  unresolvedModalTitle: document.getElementById("unresolved-modal-title"),
+  unresolvedSummary: document.getElementById("unresolved-summary"),
+  unresolvedForm: document.getElementById("unresolved-form"),
+  unresolvedTitle: document.getElementById("unresolved-title"),
+  unresolvedShelf: document.getElementById("unresolved-shelf"),
+  unresolvedNote: document.getElementById("unresolved-note"),
+  unresolvedError: document.getElementById("unresolved-error"),
+  btnUnresolvedSaveBook: document.getElementById("btn-unresolved-save-book"),
+  btnUnresolvedRecordOnly: document.getElementById("btn-unresolved-record-only"),
+  btnUnresolvedFullManual: document.getElementById("btn-unresolved-full-manual"),
 
   toast: document.getElementById("toast"),
 };
@@ -193,12 +242,53 @@ function attachCoverFallbacks(container) {
   });
 }
 
+function mergeTags(first, second) {
+  const result = [];
+  const seen = new Set();
+  for (const tag of [...(Array.isArray(first) ? first : []), ...(Array.isArray(second) ? second : [])]) {
+    const cleaned = String(tag ?? "").trim();
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      result.push(cleaned);
+    }
+  }
+  return result;
+}
+
+function formatDateTime(ms) {
+  if (!ms) return "";
+  try {
+    return new Date(ms).toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
 function hasOpenModal() {
   return (
     !els.confirmModal.classList.contains("is-hidden") ||
     !els.entryModal.classList.contains("is-hidden") ||
-    !els.detailModal.classList.contains("is-hidden")
+    !els.detailModal.classList.contains("is-hidden") ||
+    !els.unresolvedModal.classList.contains("is-hidden")
   );
+}
+
+function scheduleResumeAndDrain() {
+  queueMicrotask(() => {
+    if (!hasOpenModal() && !isRetryBusy()) {
+      if (state.resumeAfterModal && state.activeTab === "scan" && scanner.running) {
+        state.resumeAfterModal = false;
+        scanner.resume();
+      }
+      lookupQueue.drain();
+    }
+    renderScanQueue(lookupQueue.snapshot());
+  });
 }
 
 function openModal(modalEl) {
@@ -207,30 +297,31 @@ function openModal(modalEl) {
     scanner.pause();
   }
   modalEl.classList.remove("is-hidden");
+  renderScanQueue(lookupQueue.snapshot());
 }
 
 function closeModal(modalEl) {
   modalEl.classList.add("is-hidden");
   if (modalEl === els.confirmModal) {
     state.pendingMetadata = null;
+    state.pendingEnrichItem = null;
+    state.pendingEnrichBook = null;
+    els.confirmStatus.value = "unread";
   } else if (modalEl === els.entryModal) {
     state.editingBook = null;
     state.entryExtraFields = null;
   } else if (modalEl === els.detailModal) {
     state.detailBook = null;
+  } else if (modalEl === els.unresolvedModal) {
+    state.unresolvedContext = null;
   }
-  if (!hasOpenModal() && state.resumeAfterModal && state.activeTab === "scan" && scanner.running) {
-    state.resumeAfterModal = false;
-    scanner.resume();
-  }
+  scheduleResumeAndDrain();
 }
 
 const scanner = new IsbnScanner({
   videoEl: els.videoEl,
   fallbackContainerId: "qr-fallback-reader",
-  onDetected: (isbn) => {
-    handleLookup(isbn, { fromScanner: true });
-  },
+  onDetected: (isbn) => enqueueLookup(isbn, { fromScanner: true }),
   onStateChange: ({ running, paused, mode, torchSupported, torchOn }) => {
     els.viewfinderWrap.classList.toggle("is-native", running && mode === "native");
     els.viewfinderWrap.classList.toggle("is-fallback", running && mode === "fallback");
@@ -269,9 +360,18 @@ function switchTab(tab) {
       scanner.pause();
     }
     refreshBooks();
-  } else if (tab === "scan" && scanner.running && scanner.paused && !hasOpenModal()) {
-    scanner.resume();
+  } else if (tab === "pending") {
+    if (scanner.running && !scanner.paused) {
+      scanner.pause();
+    }
+    refreshUnresolved();
+  } else if (tab === "scan") {
+    if (scanner.running && scanner.paused && !hasOpenModal()) {
+      scanner.resume();
+    }
+    lookupQueue.drain();
   }
+  renderScanQueue(lookupQueue.snapshot());
 }
 
 function updateShelves(shelves) {
@@ -335,6 +435,9 @@ function renderBooks() {
       : "";
     const statusLabel = STATUS_LABELS[book.status] || book.status;
     const sourceLabel = SOURCE_LABELS[book.source] || book.source || "未知";
+    const pendingBadge = state.pendingByIsbn.has(book.isbn)
+      ? `<span class="badge badge-gold">待补全</span>`
+      : "";
     const bookTags = Array.isArray(book.tags) ? book.tags : [];
     const tagBadges = bookTags
       .slice(0, 3)
@@ -352,6 +455,7 @@ function renderBooks() {
         <p class="book-meta">${escapeHtml([book.publisher, book.pub_date].filter(Boolean).join(" · ") || book.isbn)}</p>
         <div class="book-badges">
           <span class="badge badge-accent">${escapeHtml(statusLabel)}</span>
+          ${pendingBadge}
           <span class="badge badge-muted">来源：${escapeHtml(sourceLabel)}</span>
           ${ratingBadge}
           ${shelfBadge}
@@ -387,26 +491,322 @@ async function refreshBooks() {
   }
 }
 
-function renderRecentCard({ badge, title, subtitle, book }) {
-  const sourceSuffix = book
-    ? ` · 来源：${SOURCE_LABELS[book.source] || book.source || "未知"}`
-    : "";
-  els.scanRecentCard.innerHTML = `
-    <div class="recent-meta">
-      <p class="recent-title"><span class="badge badge-accent">${escapeHtml(badge)}</span> ${escapeHtml(title)}</p>
-      <p class="recent-sub">${escapeHtml(`${subtitle}${sourceSuffix}`)}</p>
-    </div>
-    ${book ? `<button type="button" class="btn btn-secondary" id="btn-recent-detail">查看详情</button>` : ""}
-  `;
-  els.scanRecentCard.classList.remove("is-hidden");
-  if (book) {
-    const btn = document.getElementById("btn-recent-detail");
-    btn?.addEventListener("click", () => openDetailModal(book));
+function updatePendingExportLinks() {
+  const status = state.pendingFilterStatus || "pending";
+  els.btnExportPendingTxt.href = unresolvedExportUrl({ status, format: "txt" });
+  els.btnExportPendingJson.href = unresolvedExportUrl({ status, format: "json" });
+}
+
+function updatePendingCounts(pendingCount) {
+  const count = Number(pendingCount) || 0;
+  els.headerPendingCount.textContent = String(count);
+  els.mobilePendingCount.textContent = String(count);
+  els.mobilePendingCount.classList.toggle("is-hidden", count <= 0);
+}
+
+function renderPending() {
+  els.pendingList.innerHTML = "";
+  updatePendingExportLinks();
+
+  if (!state.unresolvedItems.length) {
+    els.pendingEmpty.classList.remove("is-hidden");
+    return;
+  }
+  els.pendingEmpty.classList.add("is-hidden");
+
+  const fragment = document.createDocumentFragment();
+  for (const item of state.unresolvedItems) {
+    const card = document.createElement("article");
+    card.className = "pending-card";
+
+    const displayTitle = item.title || item.book_title || "未填书名";
+    const statusBadge = item.status === "resolved"
+      ? `<span class="badge badge-accent">已解决</span>`
+      : `<span class="badge badge-gold">待补全</span>`;
+    const linkedBadge = item.book_id
+      ? `<span class="badge badge-accent">已入库</span>`
+      : `<span class="badge badge-muted">仅记录</span>`;
+    const attemptBadge = `<span class="badge badge-muted">已尝试 ${escapeHtml(item.attempts || 1)} 次</span>`;
+
+    const isbnParts = [`ISBN-13: ${item.isbn}`];
+    if (item.isbn10) isbnParts.push(`ISBN-10: ${item.isbn10}`);
+    if (item.raw_isbn && item.raw_isbn !== item.isbn && item.raw_isbn !== item.isbn10) {
+      isbnParts.push(`原始输入: ${item.raw_isbn}`);
+    }
+
+    const metaParts = [];
+    if (item.shelf) metaParts.push(`书架：${item.shelf}`);
+    if (item.note) metaParts.push(`备注：${item.note}`);
+    if (item.last_tried_at) metaParts.push(`最近查询：${formatDateTime(item.last_tried_at)}`);
+
+    const reasonText = item.provider_errors?.length
+      ? item.provider_errors.join("；")
+      : "所有数据源均未查到该书目";
+
+    const isRetryingThis = state.inFlightRetryIds.has(item.id);
+    card.innerHTML = `
+      <div class="pending-card-head">
+        <p class="pending-title">${escapeHtml(displayTitle)}</p>
+        <div class="book-badges">
+          ${statusBadge}
+          ${linkedBadge}
+          ${attemptBadge}
+        </div>
+      </div>
+      <p class="pending-isbn-line">${escapeHtml(isbnParts.join(" · "))}</p>
+      ${metaParts.length ? `<p class="pending-meta-line">${escapeHtml(metaParts.join(" · "))}</p>` : ""}
+      <p class="pending-reason">${escapeHtml(reasonText)}</p>
+      <div class="pending-actions">
+        <button type="button" class="btn btn-primary" data-action="retry"${isRetryingThis ? " disabled" : ""}>${isRetryingThis ? "查询中…" : "重新查询"}</button>
+        <button type="button" class="btn btn-secondary" data-action="edit">编辑 / 补书名</button>
+        ${item.book_id ? `<button type="button" class="btn btn-secondary" data-action="view-book">查看书目</button>` : ""}
+        <button type="button" class="btn btn-ghost" data-action="toggle-status">${item.status === "resolved" ? "重新打开" : "标记已解决"}</button>
+        <button type="button" class="btn btn-danger" data-action="delete">删除</button>
+      </div>
+    `;
+
+    card.querySelector('[data-action="retry"]')?.addEventListener("click", (ev) => {
+      triggerRetryForItem(item, ev.currentTarget);
+    });
+    card.querySelector('[data-action="edit"]')?.addEventListener("click", () => {
+      openUnresolvedModal({ mode: "edit", item });
+    });
+    card.querySelector('[data-action="view-book"]')?.addEventListener("click", async () => {
+      if (!item.book_id) return;
+      try {
+        const book = await getBook(item.book_id);
+        openDetailModal(book);
+      } catch (err) {
+        showToast(`打开书目失败：${err.message}`);
+      }
+    });
+    card.querySelector('[data-action="toggle-status"]')?.addEventListener("click", async () => {
+      const nextStatus = item.status === "resolved" ? "pending" : "resolved";
+      try {
+        await updateUnresolved(item.id, { status: nextStatus });
+        showToast(nextStatus === "resolved" ? "已标记为已解决" : "已重新打开");
+        refreshUnresolved();
+      } catch (err) {
+        showToast(`更新失败：${err.message}`);
+      }
+    });
+    card.querySelector('[data-action="delete"]')?.addEventListener("click", async () => {
+      const tip = item.book_id
+        ? `确定删除 ${item.isbn} 的待补全记录吗？（书库中已关联的书目会保留）`
+        : `确定删除 ${item.isbn} 的待补全记录吗？`;
+      if (!window.confirm(tip)) return;
+      try {
+        await deleteUnresolved(item.id);
+        showToast("已删除记录");
+        refreshUnresolved();
+      } catch (err) {
+        showToast(`删除失败：${err.message}`);
+      }
+    });
+
+    fragment.appendChild(card);
+  }
+
+  els.pendingList.appendChild(fragment);
+}
+
+async function refreshUnresolved() {
+  const seq = ++state.unresolvedReqSeq;
+  try {
+    const needSeparateMap = state.pendingFilterStatus !== "pending" || Boolean(state.pendingFilterQ.trim());
+    const [data, pendingAllData] = await Promise.all([
+      listUnresolved({
+        status: state.pendingFilterStatus,
+        q: state.pendingFilterQ,
+      }),
+      needSeparateMap
+        ? listUnresolved({ status: "pending", q: "" })
+        : Promise.resolve(null),
+    ]);
+
+    if (seq !== state.unresolvedReqSeq) {
+      return;
+    }
+
+    state.unresolvedItems = data.items || [];
+    els.pendingTotal.textContent = String(data.total ?? state.unresolvedItems.length);
+    updatePendingCounts(data.stats?.pending ?? 0);
+
+    const mapSource = pendingAllData ? (pendingAllData.items || []) : state.unresolvedItems;
+    const nextMap = new Map();
+    for (const item of mapSource) {
+      if (item.status === "pending") {
+        nextMap.set(item.isbn, item);
+      }
+    }
+    state.pendingByIsbn = nextMap;
+
+    renderPending();
+    renderBooks();
+  } catch (err) {
+    if (seq === state.unresolvedReqSeq) {
+      showToast(`加载待补全列表失败：${err.message}`);
+    }
   }
 }
 
-function openConfirmModal(metadata) {
+async function copyAllPendingIsbns() {
+  const uniqueIsbns = [...new Set(state.unresolvedItems.map((item) => item.isbn).filter(Boolean))];
+  if (!uniqueIsbns.length) {
+    showToast("当前列表没有可复制的 ISBN");
+    return;
+  }
+  const text = uniqueIsbns.join("\n");
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    showToast(`已复制 ${uniqueIsbns.length} 个 ISBN`);
+  } catch (err) {
+    showToast(`复制失败：${err.message}`);
+  }
+}
+
+async function triggerRetryForItem(item, triggerBtn = null) {
+  if (!item) return;
+  if (state.inFlightRetryIds.size > 0) {
+    if (!state.inFlightRetryIds.has(item.id)) {
+      showToast("正在重新查询其他记录，请稍候");
+    }
+    return;
+  }
+  state.inFlightRetryIds.add(item.id);
+  if (triggerBtn) triggerBtn.disabled = true;
+  renderPending();
+  try {
+    const res = await retryUnresolved(item.id);
+    await refreshUnresolved();
+    if (res.found && res.metadata) {
+      if (hasOpenModal()) {
+        showToast(`已查到《${res.metadata.title}》，关闭当前弹层后可重新查询回填`);
+      } else {
+        openConfirmModal(res.metadata, {
+          enrichItem: res.item,
+          existingBook: res.existing_book || null,
+        });
+      }
+    } else {
+      const errTip = res.provider_errors?.length ? `（${res.provider_errors.join("；")}）` : "";
+      showToast(`仍未查到该书信息${errTip}`);
+    }
+  } catch (err) {
+    showToast(`重新查询失败：${err.message}`);
+  } finally {
+    state.inFlightRetryIds.delete(item.id);
+    if (triggerBtn) triggerBtn.disabled = false;
+    renderPending();
+    scheduleResumeAndDrain();
+  }
+}
+
+function renderRecentCard({ badge, badgeClass = "badge-accent", title, subtitle, book = null, actionLabel = "", onAction = null }) {
+  const sourceSuffix = book
+    ? ` · 来源：${SOURCE_LABELS[book.source] || book.source || "未知"}`
+    : "";
+  const buttonHtml = book
+    ? `<button type="button" class="btn btn-secondary" id="btn-recent-action">查看详情</button>`
+    : (actionLabel && onAction
+      ? `<button type="button" class="btn btn-secondary" id="btn-recent-action">${escapeHtml(actionLabel)}</button>`
+      : "");
+  els.scanRecentCard.innerHTML = `
+    <div class="recent-meta">
+      <p class="recent-title"><span class="badge ${escapeHtml(badgeClass)}">${escapeHtml(badge)}</span> ${escapeHtml(title)}</p>
+      <p class="recent-sub">${escapeHtml(`${subtitle}${sourceSuffix}`)}</p>
+    </div>
+    ${buttonHtml}
+  `;
+  els.scanRecentCard.classList.remove("is-hidden");
+  const btn = document.getElementById("btn-recent-action");
+  if (book && btn) {
+    btn.addEventListener("click", () => openDetailModal(book));
+  } else if (actionLabel && onAction && btn) {
+    btn.addEventListener("click", onAction);
+  }
+}
+
+function openUnresolvedModal({
+  mode = "create",
+  isbn = "",
+  isbn10 = null,
+  rawIsbn = "",
+  providerErrors = [],
+  existing = null,
+  item = null,
+} = {}) {
+  const target = item || existing;
+  const resolvedIsbn = item?.isbn || isbn;
+  const resolvedIsbn10 = item?.isbn10 ?? isbn10 ?? isbn13ToIsbn10(resolvedIsbn);
+  const resolvedRaw = item?.raw_isbn || rawIsbn || existing?.raw_isbn || resolvedIsbn;
+  const errors = item ? (item.provider_errors || []) : (providerErrors || []);
+
+  state.unresolvedContext = {
+    mode,
+    isbn: resolvedIsbn,
+    isbn10: resolvedIsbn10,
+    rawIsbn: resolvedRaw,
+    providerErrors: errors,
+    item: item || existing || null,
+  };
+
+  els.unresolvedError.classList.add("is-hidden");
+  els.unresolvedError.textContent = "";
+
+  const isEdit = mode === "edit" && Boolean(item);
+  els.unresolvedModalTitle.textContent = isEdit ? "编辑待补全记录" : "未查到书目 · 兜底记录";
+  els.btnUnresolvedSaveBook.textContent = isEdit
+    ? (item.book_id ? "保存并同步书名" : "带书名入库")
+    : "带书名入库并记入待补全";
+  els.btnUnresolvedRecordOnly.textContent = isEdit ? "仅保存记录" : "仅记下 ISBN，稍后处理";
+  els.btnUnresolvedFullManual.classList.toggle("is-hidden", isEdit && Boolean(item?.book_id));
+
+  const isbnLines = [`<p class="pending-isbn-line">ISBN-13：${escapeHtml(resolvedIsbn)}</p>`];
+  if (resolvedIsbn10) {
+    isbnLines.push(`<p class="pending-isbn-line">ISBN-10：${escapeHtml(resolvedIsbn10)}</p>`);
+  }
+  if (resolvedRaw && resolvedRaw !== resolvedIsbn && resolvedRaw !== resolvedIsbn10) {
+    isbnLines.push(`<p class="pending-isbn-line">原始输入：${escapeHtml(resolvedRaw)}</p>`);
+  }
+  const reasonText = errors.length
+    ? `查询原因：${errors.join("；")}`
+    : "所有数据源均未查到该书目";
+  isbnLines.push(`<p class="pending-reason">${escapeHtml(reasonText)}</p>`);
+  els.unresolvedSummary.innerHTML = isbnLines.join("");
+
+  els.unresolvedTitle.value = target?.title || target?.book_title || "";
+  els.unresolvedShelf.value = target?.shelf || els.confirmShelf.value || "";
+  els.unresolvedNote.value = target?.note || "";
+
+  openModal(els.unresolvedModal);
+  window.setTimeout(() => {
+    els.unresolvedTitle.focus();
+  }, 50);
+}
+
+function openConfirmModal(metadata, { enrichItem = null, existingBook = null } = {}) {
   state.pendingMetadata = metadata;
+  state.pendingEnrichItem = enrichItem;
+  state.pendingEnrichBook = existingBook;
+
+  const isEnrich = Boolean(enrichItem);
+  els.confirmTitle.textContent = isEnrich ? "查到书目 · 确认回填补全" : "确认加入书库";
+  els.btnConfirmSave.textContent = isEnrich ? "回填补全并标记已解决" : "加入书库";
+  els.btnConfirmEdit.classList.toggle("is-hidden", isEnrich);
+
   const coverSrc = metadata.cover_url ? coverProxyUrl(metadata.cover_url) : null;
   const sourceLabel = SOURCE_LABELS[metadata.source] || metadata.source;
   const ratingHtml = metadata.douban_rating != null
@@ -429,8 +829,13 @@ function openConfirmModal(metadata) {
     </div>
   `;
   attachCoverFallbacks(els.confirmBody);
-  els.confirmStatus.value = "unread";
-  els.confirmTags.value = formatTagsInput(metadata.tags);
+  els.confirmStatus.value = isEnrich ? (existingBook?.status || "unread") : "unread";
+  if (isEnrich) {
+    els.confirmShelf.value = existingBook?.shelf || enrichItem.shelf || "";
+    els.confirmTags.value = formatTagsInput(mergeTags(existingBook?.tags, metadata.tags));
+  } else {
+    els.confirmTags.value = formatTagsInput(metadata.tags);
+  }
   openModal(els.confirmModal);
 }
 
@@ -551,6 +956,9 @@ function openDetailModal(book) {
     els.btnDetailDouban.classList.add("is-hidden");
   }
 
+  const pendingItem = state.pendingByIsbn.get(book.isbn) || null;
+  els.btnDetailRetry.classList.toggle("is-hidden", !pendingItem);
+
   const statusSelect = document.getElementById("detail-status-select");
   statusSelect?.addEventListener("change", async () => {
     try {
@@ -602,28 +1010,114 @@ async function saveMetadataToLibrary(metadata, status, shelf, tags) {
   return createBook(payload);
 }
 
-async function handleLookup(rawIsbn, { fromScanner = false } = {}) {
-  if (state.lookupBusy) return;
-  let isbn;
-  try {
-    isbn = canonicalizeIsbn(rawIsbn);
-  } catch (err) {
-    setScanStatus(err.message);
+const lookupQueue = new LookupQueue({
+  canProcess: () =>
+    !hasOpenModal() &&
+    !isRetryBusy() &&
+    (state.activeTab === "scan" || els.toggleContinuous.checked),
+  processItem: (item) => processLookupItem(item),
+  onChange: (snapshot) => renderScanQueue(snapshot),
+  onError: (err, item) => {
+    showToast(`查询失败（${item.isbn}）：${err.message}`);
+    setScanStatus(`查询失败：${err.message}`);
+  },
+});
+
+function renderScanQueue({ active, waiting }) {
+  if (!active && !waiting.length) {
+    els.scanQueueBar.classList.add("is-hidden");
+    els.scanQueueBar.innerHTML = "";
     return;
   }
 
-  state.lookupBusy = true;
-  els.btnLookupIsbn.disabled = true;
-  setScanStatus(`正在查询 ISBN ${isbn}…`);
-  if (fromScanner && !els.toggleContinuous.checked && scanner.running && !scanner.paused) {
-    state.resumeAfterModal = true;
-    scanner.pause();
+  const headLeft = active
+    ? `<span class="badge badge-accent">查询中</span><span class="queue-isbn">ISBN ${escapeHtml(active.isbn)}</span>`
+    : `<span class="badge badge-gold">等待确认</span><span>${hasOpenModal() ? "当前弹层关闭后继续处理" : "返回扫码页或开启连扫后继续处理"}</span>`;
+
+  const waitingBadge = waiting.length
+    ? `<span class="badge badge-muted">排队 ${escapeHtml(waiting.length)} 本</span>`
+    : "";
+
+  const clearBtn = waiting.length
+    ? `<button type="button" class="btn btn-ghost" id="btn-clear-queue">清空排队</button>`
+    : "";
+
+  const chipsHtml = waiting.length
+    ? `<div class="queue-chips">${waiting
+        .map(
+          (item) =>
+            `<span class="queue-chip"><span>${escapeHtml(item.isbn)}</span><button type="button" class="queue-chip-remove" data-remove-isbn="${escapeHtml(item.isbn)}" aria-label="移除 ${escapeHtml(item.isbn)}">&times;</button></span>`
+        )
+        .join("")}</div>`
+    : "";
+
+  els.scanQueueBar.innerHTML = `
+    <div class="queue-bar-head">
+      <div class="queue-bar-title">${headLeft}${waitingBadge}</div>
+      ${clearBtn}
+    </div>
+    ${chipsHtml}
+  `;
+  els.scanQueueBar.classList.remove("is-hidden");
+
+  els.scanQueueBar.querySelector("#btn-clear-queue")?.addEventListener("click", () => {
+    const cleared = lookupQueue.clearWaiting();
+    if (cleared > 0) {
+      showToast(`已清空 ${cleared} 本排队记录`);
+    }
+  });
+
+  els.scanQueueBar.querySelectorAll("[data-remove-isbn]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetIsbn = btn.dataset.removeIsbn || "";
+      if (targetIsbn && lookupQueue.remove(targetIsbn)) {
+        showToast(`已移除排队：${targetIsbn}`);
+      }
+    });
+  });
+}
+
+function enqueueLookup(rawIsbn, { fromScanner = false } = {}) {
+  const rawInput = String(rawIsbn || "").trim();
+  let isbn;
+  try {
+    isbn = canonicalizeIsbn(rawInput);
+  } catch (err) {
+    setScanStatus(err.message);
+    return false;
   }
 
-  try {
-    const res = await lookupIsbn(isbn);
-    setScanStatus("");
+  setScanStatus("");
+  if (!fromScanner) {
     els.isbnInput.value = "";
+  }
+
+  const res = lookupQueue.enqueue({ isbn, rawIsbn: rawInput, fromScanner });
+  if (!res.accepted) {
+    if (!fromScanner) {
+      showToast(`ISBN ${isbn} 已在查询队列中`);
+    }
+    return false;
+  }
+  if (res.queued) {
+    showToast(`已加入查询队列：${isbn}（排队 ${res.waitingCount} 本）`);
+  }
+  return true;
+}
+
+async function processLookupItem(item) {
+  const { isbn, rawIsbn } = item;
+  setScanStatus(`正在查询 ISBN ${isbn}…`);
+
+  try {
+    const res = item.prefetchedResult || await lookupIsbn(isbn);
+    setScanStatus("");
+
+    if (!els.toggleContinuous.checked && !lookupQueue.canProcess()) {
+      lookupQueue.requeueFront({ ...item, prefetchedResult: res });
+      showToast(`已查到 ${isbn}，关闭当前弹层或返回扫码页后展示`);
+      return;
+    }
 
     if (res.status === "already_exists" && res.book) {
       showToast("这本书已在你的图书馆");
@@ -640,7 +1134,7 @@ async function handleLookup(rawIsbn, { fromScanner = false } = {}) {
     }
 
     if (res.status === "fetched" && res.metadata) {
-      if (fromScanner && els.toggleContinuous.checked) {
+      if (els.toggleContinuous.checked) {
         try {
           const saved = await saveMetadataToLibrary(
             res.metadata,
@@ -656,6 +1150,7 @@ async function handleLookup(rawIsbn, { fromScanner = false } = {}) {
             book: saved,
           });
           refreshBooks();
+          refreshUnresolved();
         } catch (saveErr) {
           if (saveErr.status === 409 && saveErr.data?.existing_book) {
             showToast("这本书已在你的图书馆");
@@ -670,25 +1165,65 @@ async function handleLookup(rawIsbn, { fromScanner = false } = {}) {
     }
 
     const errTip = res.provider_errors?.length ? `（${res.provider_errors.join("；")}）` : "";
-    showToast(`未查到该书信息${errTip}，可手动录入`);
+    const resolvedIsbn10 = res.isbn10 || isbn13ToIsbn10(res.isbn);
+    if (els.toggleContinuous.checked) {
+      try {
+        const recorded = await recordUnresolved({
+          isbn: res.isbn,
+          raw_isbn: rawIsbn,
+          provider_errors: res.provider_errors || [],
+          add_to_library: false,
+        });
+        showToast("未查到该书，已记入「待补全」");
+        renderRecentCard({
+          badge: "待补全",
+          badgeClass: "badge-gold",
+          title: recorded.item?.title || `ISBN ${res.isbn}`,
+          subtitle: errTip || "已自动记入待补全列表，可点击右侧补填书名",
+          actionLabel: "补填书名",
+          onAction: () => {
+            openUnresolvedModal({
+              mode: "edit",
+              item: recorded.item,
+            });
+          },
+        });
+        refreshUnresolved();
+      } catch (recordErr) {
+        showToast(`未查到该书，且记录失败：${recordErr.message}`);
+      }
+      return;
+    }
+
+    showToast(`未查到该书信息${errTip}，已打开兜底记录`);
     renderRecentCard({
       badge: "未找到",
-      title: `ISBN ${isbn}`,
-      subtitle: errTip || "可点击右侧「手动录入」补充信息",
-      book: null,
+      badgeClass: "badge-gold",
+      title: `ISBN ${res.isbn}`,
+      subtitle: errTip || "可输入书名快速入库，或仅记下 ISBN 稍后处理",
+      actionLabel: "兜底记录",
+      onAction: () => {
+        openUnresolvedModal({
+          mode: "create",
+          isbn: res.isbn,
+          isbn10: resolvedIsbn10,
+          rawIsbn,
+          providerErrors: res.provider_errors || [],
+          existing: res.unresolved || null,
+        });
+      },
     });
-    if (!els.toggleContinuous.checked) {
-      openEntryModal({ prefillIsbn: isbn });
-    }
+    openUnresolvedModal({
+      mode: "create",
+      isbn: res.isbn,
+      isbn10: resolvedIsbn10,
+      rawIsbn,
+      providerErrors: res.provider_errors || [],
+      existing: res.unresolved || null,
+    });
   } catch (err) {
+    showToast(`查询失败（${isbn}）：${err.message}`);
     setScanStatus(`查询失败：${err.message}`);
-  } finally {
-    state.lookupBusy = false;
-    els.btnLookupIsbn.disabled = false;
-    if (!hasOpenModal() && state.resumeAfterModal && state.activeTab === "scan" && scanner.running) {
-      state.resumeAfterModal = false;
-      scanner.resume();
-    }
   }
 }
 
@@ -724,7 +1259,12 @@ function bindEvents() {
       els.isbnInput.focus();
       return;
     }
-    handleLookup(val, { fromScanner: false });
+    enqueueLookup(val, { fromScanner: false });
+  });
+
+  els.toggleContinuous.addEventListener("change", () => {
+    lookupQueue.drain();
+    renderScanQueue(lookupQueue.snapshot());
   });
 
   els.btnOpenManual.addEventListener("click", () => {
@@ -734,15 +1274,52 @@ function bindEvents() {
   els.btnConfirmSave.addEventListener("click", async () => {
     const metadata = state.pendingMetadata;
     if (!metadata) return;
+    const enrichItem = state.pendingEnrichItem;
+    const existingBook = state.pendingEnrichBook;
     els.btnConfirmSave.disabled = true;
+    els.btnConfirmEdit.disabled = true;
+    const isStillCurrent = () =>
+      state.pendingMetadata === metadata && state.pendingEnrichItem === enrichItem;
     try {
+      if (enrichItem) {
+        const editedTags = parseTagsInput(els.confirmTags.value);
+        const mergedTags = mergeTags(existingBook?.tags, editedTags);
+        const res = await enrichUnresolved(enrichItem.id, {
+          title: metadata.title,
+          subtitle: metadata.subtitle,
+          author: metadata.author,
+          translator: metadata.translator,
+          publisher: metadata.publisher,
+          pub_date: metadata.pub_date,
+          pages: metadata.pages,
+          price: metadata.price,
+          description: metadata.description,
+          douban_rating: metadata.douban_rating,
+          douban_url: metadata.douban_url,
+          cover_url: metadata.cover_url,
+          source: metadata.source || "manual",
+          status: els.confirmStatus.value || existingBook?.status || "unread",
+          shelf: els.confirmShelf.value.trim() || null,
+          tags: mergedTags,
+        });
+        if (isStillCurrent()) {
+          closeModal(els.confirmModal);
+        }
+        showToast(`已回填补全：${res.book?.title || metadata.title}`);
+        refreshBooks();
+        refreshUnresolved();
+        return;
+      }
+
       const saved = await saveMetadataToLibrary(
         metadata,
         els.confirmStatus.value,
         els.confirmShelf.value.trim(),
         parseTagsInput(els.confirmTags.value)
       );
-      closeModal(els.confirmModal);
+      if (isStillCurrent()) {
+        closeModal(els.confirmModal);
+      }
       showToast(`已加入：${saved.title}`);
       renderRecentCard({
         badge: "已入库",
@@ -751,16 +1328,20 @@ function bindEvents() {
         book: saved,
       });
       refreshBooks();
+      refreshUnresolved();
     } catch (err) {
       if (err.status === 409 && err.data?.existing_book) {
-        closeModal(els.confirmModal);
+        if (isStillCurrent()) {
+          closeModal(els.confirmModal);
+          openDetailModal(err.data.existing_book);
+        }
         showToast("这本书已在你的图书馆");
-        openDetailModal(err.data.existing_book);
       } else {
         showToast(`保存失败：${err.message}`);
       }
     } finally {
       els.btnConfirmSave.disabled = false;
+      els.btnConfirmEdit.disabled = false;
     }
   });
 
@@ -827,10 +1408,156 @@ function bindEvents() {
         });
       }
       refreshBooks();
+      refreshUnresolved();
     } catch (err) {
       els.entryError.textContent = err.message;
       els.entryError.classList.remove("is-hidden");
     }
+  });
+
+  function setUnresolvedActionsDisabled(disabled) {
+    els.btnUnresolvedSaveBook.disabled = disabled;
+    els.btnUnresolvedRecordOnly.disabled = disabled;
+    els.btnUnresolvedFullManual.disabled = disabled;
+  }
+
+  els.unresolvedForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const ctx = state.unresolvedContext;
+    if (!ctx) return;
+    els.unresolvedError.classList.add("is-hidden");
+
+    const title = els.unresolvedTitle.value.trim();
+    if (!title) {
+      els.unresolvedError.textContent = "带书名入库时请先填写书名";
+      els.unresolvedError.classList.remove("is-hidden");
+      els.unresolvedTitle.focus();
+      return;
+    }
+
+    const shelf = els.unresolvedShelf.value.trim() || null;
+    const note = els.unresolvedNote.value.trim() || null;
+    setUnresolvedActionsDisabled(true);
+    try {
+      if (ctx.mode === "edit" && ctx.item?.book_id) {
+        await updateUnresolved(ctx.item.id, { title, shelf, note });
+        if (state.unresolvedContext === ctx) {
+          closeModal(els.unresolvedModal);
+        }
+        showToast("已保存并同步书名");
+      } else {
+        const res = await recordUnresolved({
+          isbn: ctx.isbn,
+          raw_isbn: ctx.rawIsbn,
+          title,
+          shelf,
+          note,
+          status: "unread",
+          provider_errors: ctx.providerErrors || [],
+          add_to_library: true,
+        });
+        if (state.unresolvedContext === ctx) {
+          closeModal(els.unresolvedModal);
+        }
+        showToast(`已入库并记入待补全：${res.book?.title || title}`);
+        if (res.book) {
+          renderRecentCard({
+            badge: "待补全",
+            badgeClass: "badge-gold",
+            title: res.book.title,
+            subtitle: `已加入书库 · ISBN ${res.book.isbn}`,
+            book: res.book,
+          });
+        }
+      }
+      refreshBooks();
+      refreshUnresolved();
+    } catch (err) {
+      if (state.unresolvedContext === ctx) {
+        els.unresolvedError.textContent = err.message;
+        els.unresolvedError.classList.remove("is-hidden");
+      } else {
+        showToast(`保存失败：${err.message}`);
+      }
+    } finally {
+      setUnresolvedActionsDisabled(false);
+    }
+  });
+
+  els.btnUnresolvedRecordOnly.addEventListener("click", async () => {
+    const ctx = state.unresolvedContext;
+    if (!ctx) return;
+    els.unresolvedError.classList.add("is-hidden");
+
+    const title = els.unresolvedTitle.value.trim() || null;
+    const shelf = els.unresolvedShelf.value.trim() || null;
+    const note = els.unresolvedNote.value.trim() || null;
+    setUnresolvedActionsDisabled(true);
+    try {
+      if (ctx.mode === "edit" && ctx.item) {
+        await updateUnresolved(ctx.item.id, { title, shelf, note });
+        if (state.unresolvedContext === ctx) {
+          closeModal(els.unresolvedModal);
+        }
+        showToast("已更新待补全记录");
+      } else {
+        const res = await recordUnresolved({
+          isbn: ctx.isbn,
+          raw_isbn: ctx.rawIsbn,
+          title,
+          shelf,
+          note,
+          provider_errors: ctx.providerErrors || [],
+          add_to_library: false,
+        });
+        if (state.unresolvedContext === ctx) {
+          closeModal(els.unresolvedModal);
+        }
+        showToast("已记入「待补全」列表");
+        renderRecentCard({
+          badge: "待补全",
+          badgeClass: "badge-gold",
+          title: res.item?.title || `ISBN ${ctx.isbn}`,
+          subtitle: "已记录，稍后可在「待补全」页面重查或导出",
+          actionLabel: "编辑记录",
+          onAction: () => openUnresolvedModal({ mode: "edit", item: res.item }),
+        });
+      }
+      refreshUnresolved();
+    } catch (err) {
+      if (state.unresolvedContext === ctx) {
+        els.unresolvedError.textContent = err.message;
+        els.unresolvedError.classList.remove("is-hidden");
+      } else {
+        showToast(`保存失败：${err.message}`);
+      }
+    } finally {
+      setUnresolvedActionsDisabled(false);
+    }
+  });
+
+  els.btnUnresolvedFullManual.addEventListener("click", () => {
+    const ctx = state.unresolvedContext;
+    const title = els.unresolvedTitle.value.trim();
+    const shelf = els.unresolvedShelf.value.trim();
+    const note = els.unresolvedNote.value.trim();
+    closeModal(els.unresolvedModal);
+    openEntryModal({ prefillIsbn: ctx?.isbn || "" });
+    if (title) els.entryBookTitle.value = title;
+    if (shelf) els.entryShelf.value = shelf;
+    if (note) els.entryNote.value = note;
+  });
+
+  els.btnDetailRetry.addEventListener("click", () => {
+    const book = state.detailBook;
+    if (!book) return;
+    const pendingItem = state.pendingByIsbn.get(book.isbn);
+    if (!pendingItem) {
+      showToast("未找到对应的待补全记录");
+      return;
+    }
+    closeModal(els.detailModal);
+    triggerRetryForItem(pendingItem, els.btnDetailRetry);
   });
 
   els.btnDetailEdit.addEventListener("click", () => {
@@ -848,6 +1575,7 @@ function bindEvents() {
       closeModal(els.detailModal);
       showToast("已删除");
       refreshBooks();
+      refreshUnresolved();
     } catch (err) {
       showToast(`删除失败：${err.message}`);
     }
@@ -877,6 +1605,23 @@ function bindEvents() {
     });
   });
 
+  els.pendingSearchInput.addEventListener("input", () => {
+    state.pendingFilterQ = els.pendingSearchInput.value;
+    if (state.pendingSearchTimer) window.clearTimeout(state.pendingSearchTimer);
+    state.pendingSearchTimer = window.setTimeout(() => refreshUnresolved(), 250);
+  });
+
+  els.pendingStatusChips.forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.pendingFilterStatus = chip.dataset.pendingStatus || "pending";
+      els.pendingStatusChips.forEach((c) => c.classList.toggle("is-active", c === chip));
+      updatePendingExportLinks();
+      refreshUnresolved();
+    });
+  });
+
+  els.btnCopyPendingIsbns.addEventListener("click", () => copyAllPendingIsbns());
+
   window.addEventListener("beforeunload", () => {
     scanner.stop();
   });
@@ -884,3 +1629,4 @@ function bindEvents() {
 
 bindEvents();
 refreshBooks();
+refreshUnresolved();

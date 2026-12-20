@@ -200,5 +200,122 @@ def test_schema_migration_adds_tags_column(tmp_path):
         assert book is not None
         assert book["title"] == "旧库测试书"
         assert book["tags"] == []
+        assert repo.list_unresolved(status="all") == []
+        assert repo.unresolved_stats() == {"pending": 0, "resolved": 0, "total": 0}
+    finally:
+        repo.close()
+
+
+def test_unresolved_isbns_crud_upsert_and_stats(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        first = repo.record_unresolved(
+            isbn="9780131103627",
+            raw_isbn="0-13-110362-8",
+            isbn10="0131103628",
+            shelf="书房上层",
+            note="影印老书",
+            provider_errors=["douban: 404"],
+        )
+        assert first["attempts"] == 1
+        assert first["raw_isbn"] == "0-13-110362-8"
+        assert first["isbn10"] == "0131103628"
+        assert first["provider_errors"] == ["douban: 404"]
+        assert first["status"] == "pending"
+
+        # Upsert with canonical ISBN-13 must preserve original 10-digit raw_isbn
+        second = repo.record_unresolved(
+            isbn="9780131103627",
+            raw_isbn="9780131103627",
+            provider_errors=["openlibrary: 404"],
+        )
+        assert second["id"] == first["id"]
+        assert second["attempts"] == 2
+        assert second["raw_isbn"] == "0-13-110362-8"
+        assert second["shelf"] == "书房上层"
+        assert second["note"] == "影印老书"
+        assert second["provider_errors"] == ["openlibrary: 404"]
+
+        # Create a second unresolved record and filter by query & status
+        other = repo.record_unresolved(
+            isbn="9787302054900",
+            raw_isbn="7-302-05490-8",
+            isbn10="7302054908",
+            title="编译原理影印版",
+        )
+        assert [r["isbn"] for r in repo.list_unresolved(status="pending", q="编译")] == ["9787302054900"]
+        assert [r["isbn"] for r in repo.list_unresolved(status="pending", q="0131103628")] == ["9780131103627"]
+        assert repo.unresolved_stats() == {"pending": 2, "resolved": 0, "total": 2}
+
+        resolved = repo.update_unresolved(other["id"], {"status": "resolved"})
+        assert resolved["status"] == "resolved"
+        assert repo.unresolved_stats() == {"pending": 1, "resolved": 1, "total": 2}
+        assert len(repo.list_unresolved(status="all")) == 2
+        assert len(repo.list_unresolved(status="resolved")) == 1
+
+        deleted = repo.delete_unresolved(other["id"])
+        assert deleted is not None and deleted["id"] == other["id"]
+        assert repo.get_unresolved_by_id(other["id"]) is None
+    finally:
+        repo.close()
+
+
+def test_unresolved_book_sync_enrich_and_delete(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        book = repo.create(
+            {
+                "isbn": "9787302054900",
+                "title": "临时书名",
+                "status": "reading",
+                "shelf": "客厅-2层",
+                "note": "我的批注",
+                "tags": ["影印版", "计算机"],
+                "source": "manual",
+            }
+        )
+        item = repo.record_unresolved(
+            isbn="9787302054900",
+            raw_isbn="7-302-05490-8",
+            isbn10="7302054908",
+            title="临时书名",
+            book_id=book["id"],
+        )
+
+        # Updating book title syncs unresolved title
+        repo.update(book["id"], {"title": "书库修改后书名"})
+        assert repo.get_unresolved_by_id(item["id"])["title"] == "书库修改后书名"
+
+        # Updating unresolved title syncs book title
+        repo.update_unresolved(item["id"], {"title": "待补全修改后书名"})
+        assert repo.get_by_id(book["id"])["title"] == "待补全修改后书名"
+
+        # Enrich preserves user status/shelf/note, merges tags, updates bibliographic fields & title sync
+        enriched = repo.enrich_book(
+            book["id"],
+            {
+                "title": "编译原理（正式书名）",
+                "author": "Aho / Ullman",
+                "publisher": "清华大学出版社",
+                "tags": ["计算机", "编译原理"],
+                "source": "douban",
+            },
+            cover_file="9787302054900.jpg",
+        )
+        assert enriched["title"] == "编译原理（正式书名）"
+        assert enriched["author"] == "Aho / Ullman"
+        assert enriched["status"] == "reading"
+        assert enriched["shelf"] == "客厅-2层"
+        assert enriched["note"] == "我的批注"
+        assert enriched["tags"] == ["影印版", "计算机", "编译原理"]
+        assert enriched["source"] == "douban"
+        assert enriched["cover_file"] == "9787302054900.jpg"
+        assert repo.get_unresolved_by_id(item["id"])["title"] == "编译原理（正式书名）"
+
+        # Deleting book clears unresolved.book_id instead of deleting unresolved record
+        repo.delete(book["id"])
+        after_delete = repo.get_unresolved_by_id(item["id"])
+        assert after_delete is not None
+        assert after_delete["book_id"] is None
     finally:
         repo.close()

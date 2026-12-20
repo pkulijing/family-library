@@ -139,6 +139,35 @@ def test_openlibrary_and_isbn_work_providers():
     assert parse_isbn_work_json({"code": 1, "data": None}, "9787506365437") is None
 
 
+@respx.mock
+def test_openlibrary_matches_isbn10_key_and_returns_canonical_isbn13():
+    route = respx.get("https://openlibrary.org/api/books").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "ISBN:0131103628": {
+                    "title": "The C Programming Language",
+                    "authors": [{"name": "Brian W. Kernighan"}],
+                }
+            },
+        )
+    )
+
+    async def run():
+        async with httpx.AsyncClient() as client:
+            ol = OpenLibraryProvider(client)
+            meta = await ol.fetch_by_isbn("9780131103627")
+            assert meta is not None
+            assert meta.isbn == "9780131103627"
+            assert meta.title == "The C Programming Language"
+            assert meta.cover_url == "https://covers.openlibrary.org/b/isbn/0131103628-L.jpg?default=false"
+
+    asyncio.run(run())
+    assert route.called
+    bibkeys = route.calls[0].request.url.params.get("bibkeys")
+    assert bibkeys == "ISBN:9780131103627,ISBN:0131103628"
+
+
 class _FakeProvider:
     def __init__(self, name: str, result=None, exc=None):
         self.name = name

@@ -14,6 +14,9 @@ class ReadingStatus(str, Enum):
     collect = "collect"
 
 
+UnresolvedStatus = Literal["pending", "resolved"]
+
+
 def normalize_tags(raw: list[str] | None) -> list[str]:
     if not raw:
         return []
@@ -182,12 +185,155 @@ class BookOut(BaseModel):
     updated_at: int
 
 
+class UnresolvedIsbnCreate(BaseModel):
+    isbn: str
+    raw_isbn: str | None = None
+    title: str | None = None
+    shelf: str | None = None
+    note: str | None = None
+    status: ReadingStatus = ReadingStatus.unread
+    provider_errors: list[str] | None = None
+    add_to_library: bool = False
+
+    @field_validator("raw_isbn", "title", "shelf", "note")
+    @classmethod
+    def clean_optional(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+
+class UnresolvedIsbnUpdate(BaseModel):
+    title: str | None = None
+    shelf: str | None = None
+    note: str | None = None
+    status: UnresolvedStatus | None = None
+
+    @field_validator("title", "shelf", "note")
+    @classmethod
+    def clean_optional(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+
+class UnresolvedIsbnOut(BaseModel):
+    id: int
+    isbn: str
+    raw_isbn: str
+    isbn10: str | None = None
+    title: str | None = None
+    shelf: str | None = None
+    note: str | None = None
+    provider_errors: list[str] = Field(default_factory=list)
+    attempts: int = 1
+    book_id: int | None = None
+    book_title: str | None = None
+    book_source: str | None = None
+    status: UnresolvedStatus = "pending"
+    created_at: int
+    updated_at: int
+    last_tried_at: int
+
+
+class UnresolvedCreateResponse(BaseModel):
+    item: UnresolvedIsbnOut
+    book: BookOut | None = None
+
+
+class UnresolvedRetryResponse(BaseModel):
+    found: bool
+    item: UnresolvedIsbnOut
+    metadata: BookMetadataOut | None = None
+    existing_book: BookOut | None = None
+    provider_errors: list[str] = Field(default_factory=list)
+
+
+class UnresolvedEnrichRequest(BaseModel):
+    title: str
+    subtitle: str | None = None
+    author: str | None = None
+    translator: str | None = None
+    publisher: str | None = None
+    pub_date: str | None = None
+    pages: str | None = None
+    price: str | None = None
+    description: str | None = None
+    douban_rating: float | None = None
+    douban_url: str | None = None
+    cover_url: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    source: str = "manual"
+    status: ReadingStatus = ReadingStatus.unread
+    shelf: str | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def clean_tags(cls, value: list[str]) -> list[str]:
+        return normalize_tags(value)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("书名不能为空")
+        return stripped
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def clean_source(cls, value: object) -> str:
+        if value is None:
+            return "manual"
+        stripped = str(value).strip()
+        return stripped or "manual"
+
+    @field_validator(
+        "subtitle",
+        "author",
+        "translator",
+        "publisher",
+        "pub_date",
+        "pages",
+        "price",
+        "description",
+        "douban_url",
+        "cover_url",
+        "shelf",
+    )
+    @classmethod
+    def clean_optional(cls, value: str | None) -> str | None:
+        return _strip_optional(value)
+
+
 class LookupResponse(BaseModel):
     status: Literal["already_exists", "fetched", "not_found"]
     isbn: str
+    raw_isbn: str | None = None
+    isbn10: str | None = None
     book: BookOut | None = None
     metadata: BookMetadataOut | None = None
+    unresolved: UnresolvedIsbnOut | None = None
     provider_errors: list[str] = Field(default_factory=list)
+
+
+def row_to_unresolved_out(row: dict) -> UnresolvedIsbnOut:
+    status_raw = row.get("status")
+    status: UnresolvedStatus = "resolved" if status_raw == "resolved" else "pending"
+    return UnresolvedIsbnOut(
+        id=row["id"],
+        isbn=row["isbn"],
+        raw_isbn=row.get("raw_isbn") or row["isbn"],
+        isbn10=row.get("isbn10"),
+        title=row.get("title"),
+        shelf=row.get("shelf"),
+        note=row.get("note"),
+        provider_errors=[str(e) for e in (row.get("provider_errors") or [])],
+        attempts=int(row.get("attempts") or 1),
+        book_id=row.get("book_id"),
+        book_title=row.get("book_title"),
+        book_source=row.get("book_source"),
+        status=status,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        last_tried_at=row["last_tried_at"],
+    )
 
 
 def row_to_book_out(row: dict) -> BookOut:

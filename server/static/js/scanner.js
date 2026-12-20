@@ -63,12 +63,15 @@ export class IsbnScanner {
     if (value === this.lastIsbn && now - this.lastDetectedAt < DEBOUNCE_MS) {
       return;
     }
+    const accepted = this.onDetected(value);
+    if (accepted === false) {
+      return;
+    }
     this.lastIsbn = value;
     this.lastDetectedAt = now;
     if (navigator.vibrate) {
       navigator.vibrate(40);
     }
-    this.onDetected(value);
   }
 
   async start() {

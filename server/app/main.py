@@ -12,6 +12,7 @@ from .config import Settings, load_settings
 from .db import BookRepository
 from .routers import books as books_router
 from .routers import lookup as lookup_router
+from .routers import unresolved as unresolved_router
 from .services.cover_store import CoverStore
 from .services.providers.base import MetadataProvider
 from .services.providers.chain import ProviderChain
@@ -75,6 +76,7 @@ def create_app(
 
     application.include_router(lookup_router.router)
     application.include_router(books_router.router)
+    application.include_router(unresolved_router.router)
 
     application.mount("/covers", StaticFiles(directory=str(cfg.covers_dir)), name="covers")
 

@@ -7,12 +7,14 @@ class InvalidIsbnError(ValueError):
     """Raised when a string is not a valid ISBN-10 or ISBN-13."""
 
 
+_PREFIX_RE = re.compile(r"^\s*isbn(?:[-\s]?(?:10|13))?\s*[:：]?\s*", re.IGNORECASE)
 _CLEAN_RE = re.compile(r"[\s-]+")
 
 
 def normalize_isbn(raw: str) -> str:
-    """Remove spaces/hyphens and uppercase trailing ISBN-10 'x'."""
-    return _CLEAN_RE.sub("", raw or "").upper()
+    """Strip optional ISBN prefix, remove spaces/hyphens, and uppercase trailing 'x'."""
+    without_prefix = _PREFIX_RE.sub("", raw or "")
+    return _CLEAN_RE.sub("", without_prefix).upper()
 
 
 def _isbn10_check_digit(first_nine: str) -> str:
@@ -51,6 +53,17 @@ def isbn10_to_isbn13(isbn10: str) -> str:
         raise InvalidIsbnError(f"无效的 ISBN-10: {isbn10}")
     prefix = "978" + norm[:9]
     return prefix + _isbn13_check_digit(prefix)
+
+
+def isbn13_to_isbn10(isbn: str) -> str | None:
+    """Convert a valid ISBN-10 or 978-prefixed ISBN-13 to ISBN-10, else None."""
+    norm = normalize_isbn(isbn)
+    if is_valid_isbn10(norm):
+        return norm
+    if is_valid_isbn13(norm) and norm.startswith("978"):
+        body = norm[3:12]
+        return body + _isbn10_check_digit(body)
+    return None
 
 
 def canonicalize_isbn(raw: str) -> str:
