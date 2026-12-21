@@ -33,7 +33,6 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-  overflow-x: clip;
 }
 
 .sr-only {
@@ -53,6 +52,8 @@ body {
   position: sticky;
   top: 0;
   z-index: 20;
+  width: 100%;
+  overflow-x: clip;
   background: rgba(247, 244, 238, 0.92);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border);
@@ -166,6 +167,8 @@ body {
 /* Main */
 .main-content {
   max-width: 1080px;
+  width: 100%;
+  overflow-x: clip;
   margin: 0 auto;
   padding: 18px 16px 96px;
 }
@@ -757,6 +760,8 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .pending-card-head {
@@ -772,6 +777,8 @@ textarea:focus {
   font-size: 1rem;
   font-weight: 700;
   color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .pending-isbn-line {
@@ -944,6 +951,8 @@ textarea:focus {
 .book-grid.is-batch-mode .book-card {
   position: relative;
   padding-left: 38px;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .book-select-indicator {
@@ -1538,6 +1547,8 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .settings-card-wide {
@@ -1724,6 +1735,8 @@ textarea:focus {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
   gap: 14px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .book-card {
@@ -1739,6 +1752,8 @@ textarea:focus {
   text-align: left;
   width: 100%;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   font: inherit;
   color: inherit;
 }
@@ -1746,6 +1761,11 @@ textarea:focus {
 .book-card:hover {
   transform: translateY(-2px);
   border-color: #c6beac;
+}
+
+.book-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .book-cover {
@@ -1784,10 +1804,12 @@ textarea:focus {
 
 .book-info {
   min-width: 0;
-  flex: 1;
+  max-width: 100%;
+  flex: 1 1 0%;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow: hidden;
 }
 
 .book-title {
@@ -1799,12 +1821,15 @@ textarea:focus {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .book-meta {
   margin: 0;
   font-size: 0.82rem;
   color: var(--muted);
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1816,6 +1841,9 @@ textarea:focus {
   flex-wrap: wrap;
   gap: 5px;
   padding-top: 4px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .empty-state {
@@ -1843,6 +1871,7 @@ textarea:focus {
   left: 0;
   right: 0;
   width: 100%;
+  max-width: 100%;
   z-index: 20;
   background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(10px);
@@ -1868,6 +1897,13 @@ textarea:focus {
   align-items: center;
   gap: 2px;
   cursor: pointer;
+}
+
+.mobile-nav-btn > span:not(.mobile-nav-badge) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .mobile-nav-badge {
@@ -1911,6 +1947,7 @@ textarea:focus {
   width: 100%;
   max-width: 560px;
   max-height: 90vh;
+  overflow-x: hidden;
   overflow-y: auto;
   background: var(--surface);
   border-radius: 18px 18px 0 0;
@@ -2101,7 +2138,7 @@ textarea:focus {
 
   .settings-grid,
   .option-list-wide {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .batch-bar {
@@ -2118,13 +2155,19 @@ textarea:focus {
   }
 }
 
+@media (max-width: 565px) {
+  .book-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 520px) {
   .confirm-form,
   .form-grid,
   .form-row-3,
   .detail-quick-row,
   .batch-bar-controls {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .rating-custom-row input[type="number"] {

@@ -1,3 +1,5 @@
+import re
+
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -60,6 +62,39 @@ def test_health_and_static_assets(tmp_path):
         assert client.get("/manifest.json").status_code == 200
         assert client.get("/styles.css").status_code == 200
         assert client.get("/icon.svg").status_code == 200
+
+
+def test_static_asset_cache_headers_and_versioning(tmp_path):
+    client, _, _ = _make_client(tmp_path)
+    with client:
+        index_resp = client.get("/")
+        assert index_resp.status_code == 200
+        assert index_resp.headers.get("cache-control") == "no-cache"
+
+        css_match = re.search(r'href="/styles\.css\?v=([0-9a-f]{10})"', index_resp.text)
+        js_match = re.search(r'src="/js/app\.js\?v=([0-9a-f]{10})"', index_resp.text)
+        assert css_match is not None
+        assert js_match is not None
+        asset_version = css_match.group(1)
+        assert js_match.group(1) == asset_version
+
+        for path in [
+            f"/styles.css?v={asset_version}",
+            "/styles.css",
+            "/manifest.json",
+            f"/js/app.js?v={asset_version}",
+            "/js/api.js",
+        ]:
+            resp = client.get(path)
+            assert resp.status_code == 200, path
+            assert resp.headers.get("cache-control") == "no-cache", path
+
+        api_js = client.get("/js/api.js")
+        etag = api_js.headers.get("etag")
+        assert etag
+        not_modified = client.get("/js/api.js", headers={"If-None-Match": etag})
+        assert not_modified.status_code == 304
+        assert not_modified.headers.get("cache-control") == "no-cache"
 
 
 def test_lookup_flow_and_zero_network_on_existing(tmp_path):

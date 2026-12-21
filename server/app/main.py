@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hashlib
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
+from starlette.types import Scope
 
 from .config import Settings, load_settings
 from .db import BookRepository
@@ -21,6 +24,43 @@ from .services.providers.chain import ProviderChain
 from .services.providers.runtime import ProviderRuntime
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+def _compute_static_asset_version(static_dir: Path) -> str:
+    digest = hashlib.sha256()
+    candidates = [
+        static_dir / "index.html",
+        static_dir / "styles.css",
+        static_dir / "manifest.json",
+    ]
+    js_dir = static_dir / "js"
+    if js_dir.is_dir():
+        candidates.extend(sorted(p for p in js_dir.glob("*.js") if p.is_file()))
+    for path in sorted(candidates, key=lambda p: p.relative_to(static_dir).as_posix()):
+        if not path.is_file():
+            continue
+        digest.update(path.relative_to(static_dir).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:10]
+
+
+def _render_index_html(static_dir: Path, asset_version: str) -> str:
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    return html.replace(
+        'href="/styles.css"', f'href="/styles.css?v={asset_version}"'
+    ).replace(
+        'src="/js/app.js"', f'src="/js/app.js?v={asset_version}"'
+    )
 
 
 def create_app(
@@ -86,23 +126,34 @@ def create_app(
 
     js_dir = STATIC_DIR / "js"
     if js_dir.is_dir():
-        application.mount("/js", StaticFiles(directory=str(js_dir)), name="js")
+        application.mount("/js", _NoCacheStaticFiles(directory=str(js_dir)), name="js")
 
     vendor_dir = STATIC_DIR / "vendor"
     if vendor_dir.is_dir():
         application.mount("/vendor", StaticFiles(directory=str(vendor_dir)), name="vendor")
 
+    asset_version = _compute_static_asset_version(STATIC_DIR)
+    index_html = _render_index_html(STATIC_DIR, asset_version)
+
     @application.get("/", include_in_schema=False)
-    def serve_index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+    def serve_index() -> HTMLResponse:
+        return HTMLResponse(content=index_html, headers={"Cache-Control": "no-cache"})
 
     @application.get("/styles.css", include_in_schema=False)
     def serve_styles() -> FileResponse:
-        return FileResponse(STATIC_DIR / "styles.css", media_type="text/css")
+        return FileResponse(
+            STATIC_DIR / "styles.css",
+            media_type="text/css",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @application.get("/manifest.json", include_in_schema=False)
     def serve_manifest() -> FileResponse:
-        return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
+        return FileResponse(
+            STATIC_DIR / "manifest.json",
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @application.get("/icon.svg", include_in_schema=False)
     def serve_icon() -> FileResponse:

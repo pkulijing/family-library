@@ -1824,10 +1824,11 @@ function renderBooks() {
 
   const fragment = document.createDocumentFragment();
   state.books.forEach((book, idx) => {
-    const card = document.createElement("button");
-    card.type = "button";
+    const card = document.createElement("article");
     card.className = "book-card";
     card.dataset.bookId = String(book.id);
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
 
     const isSelected = state.batchMode && state.selectedBookIds.has(book.id);
     if (isSelected) {
@@ -1887,7 +1888,7 @@ function renderBooks() {
         </div>
       </div>
     `;
-    card.addEventListener("click", (ev) => {
+    const activateCard = (ev) => {
       if (!state.batchMode) {
         openDetailModal(book);
         return;
@@ -1915,6 +1916,14 @@ function renderBooks() {
       state.lastClickedBookIndex = idx;
       syncBatchCardClasses();
       updateBatchUI();
+    };
+    card.addEventListener("click", activateCard);
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        if (ev.repeat) return;
+        activateCard(ev);
+      }
     });
     fragment.appendChild(card);
   });
