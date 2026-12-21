@@ -1162,3 +1162,142 @@ def test_douban_rating_filters_and_sell_reason_lifecycle(tmp_path):
         assert enr_ok.status_code == 200
         assert enr_ok.json()["book"]["status"] == "read_sell"
         assert enr_ok.json()["book"]["sell_reason"] == "未读完，质量差"
+
+
+def test_stats_api_filters_and_static_assets(tmp_path):
+    import re
+
+    client, _, _ = _make_client(tmp_path)
+    with client:
+        # Static assets & navigation structure
+        index_resp = client.get("/")
+        assert index_resp.status_code == 200
+        html = index_resp.text
+        assert 'id="tab-stats"' in html
+        assert 'id="btn-header-settings"' in html
+        assert client.get("/js/stats_view.js").status_code == 200
+        assert client.get("/styles.css").status_code == 200
+
+        mobile_nav_match = re.search(r'<nav class="mobile-nav"[^>]*>(.*?)</nav>', html, re.S)
+        assert mobile_nav_match is not None
+        mobile_tabs = re.findall(r'data-tab="([^"]+)"', mobile_nav_match.group(1))
+        assert mobile_tabs == ["scan", "shelf", "pending", "stats"]
+
+        # Seed books
+        books = [
+            {
+                "isbn": "9787111544937",
+                "title": "深入理解计算机系统",
+                "owner": "爸爸",
+                "shelf": "书房",
+                "status": "read_keep",
+                "douban_rating": 9.7,
+                "tags": ["计算机", "经典"],
+            },
+            {
+                "isbn": "9787544291170",
+                "title": "百年孤独",
+                "owner": "爸爸",
+                "shelf": "客厅",
+                "status": "unread",
+                "douban_rating": 9.3,
+                "tags": ["文学", "经典"],
+            },
+            {
+                "isbn": "9780131103627",
+                "title": "C 程序设计语言",
+                "owner": "妈妈",
+                "shelf": "客厅",
+                "status": "read_keep",
+                "douban_rating": 8.4,
+                "tags": ["计算机"],
+            },
+            {
+                "isbn": "9787302054900",
+                "title": "无评分旧书",
+                "owner": None,
+                "shelf": "客厅",
+                "status": "unread",
+                "douban_rating": None,
+                "tags": ["工具"],
+            },
+        ]
+        for payload in books:
+            resp = client.post("/api/books", json=payload)
+            assert resp.status_code == 201
+
+        # Full stats
+        full_resp = client.get("/api/stats")
+        assert full_resp.status_code == 200
+        full = full_resp.json()
+        assert full["overview"]["library_total"] == 4
+        assert full["overview"]["total"] == 4
+        assert full["overview"]["rated_count"] == 3
+        assert full["overview"]["unrated_count"] == 1
+        assert full["overview"]["avg_rating"] == 9.13
+        assert full["overview"]["median_rating"] == 9.3
+        assert [item["key"] for item in full["by_owner"]] == ["爸爸", "妈妈", "__none__"]
+        assert [item["key"] for item in full["by_shelf"]] == ["客厅", "书房"]
+        assert full["by_rating_coarse"][-1]["key"] == "unrated"
+        assert full["by_rating_coarse"][-1]["count"] == 1
+        assert "经典" in [t["name"] for t in full["tags"]]
+
+        # Filter by owner
+        dad = client.get("/api/stats", params={"owner": "爸爸"}).json()
+        assert dad["overview"]["library_total"] == 4
+        assert dad["overview"]["total"] == 2
+        assert dad["overview"]["avg_rating"] == 9.5
+        assert dad["overview"]["median_rating"] == 9.5
+
+        # Filter by unassigned owner
+        unassigned = client.get("/api/stats", params={"owner": "__none__"}).json()
+        assert unassigned["overview"]["total"] == 1
+        assert unassigned["overview"]["unrated_count"] == 1
+        assert unassigned["overview"]["avg_rating"] is None
+
+        # Filter by shelf, status, tag, unrated, rating_min
+        assert client.get("/api/stats", params={"shelf": "客厅"}).json()["overview"]["total"] == 3
+        assert client.get("/api/stats", params={"status": "read_keep"}).json()["overview"]["total"] == 2
+        assert client.get("/api/stats", params={"tag": "经典"}).json()["overview"]["total"] == 2
+        assert client.get("/api/stats", params={"unrated": "false"}).json()["overview"]["total"] == 3
+        assert client.get("/api/stats", params={"rating_min": 9.0}).json()["overview"]["total"] == 2
+
+        # Invalid rating bounds -> 422
+        assert client.get("/api/stats", params={"rating_min": 11}).status_code == 422
+        assert client.get("/api/stats", params={"rating_lt": 0}).status_code == 422
+
+        # Half-open rating_lt drill-down contract for >1-decimal ratings and gte:8.5 intersection
+        frac_resp = client.post(
+            "/api/books",
+            json={
+                "isbn": "9787121380471",
+                "title": "小数评分书",
+                "douban_rating": 6.95,
+            },
+        )
+        assert frac_resp.status_code == 201
+        frac_stats = client.get("/api/stats").json()
+        bucket_6_7 = next(b for b in frac_stats["by_rating_coarse"] if b["key"] == "6_7")
+        assert bucket_6_7["count"] == 1
+        assert bucket_6_7["rating_lt"] == 7.0
+        assert (
+            len(
+                client.get(
+                    "/api/books",
+                    params={
+                        "rating_min": bucket_6_7["rating_min"],
+                        "rating_lt": bucket_6_7["rating_lt"],
+                    },
+                ).json()["items"]
+            )
+            == 1
+        )
+        assert (
+            len(
+                client.get(
+                    "/api/books",
+                    params={"rating_min": 8.5, "rating_lt": 9.0},
+                ).json()["items"]
+            )
+            == 0
+        )

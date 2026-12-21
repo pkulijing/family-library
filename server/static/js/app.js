@@ -10,6 +10,7 @@ import {
   enrichUnresolved,
   getBook,
   getOpenLibrarySettings,
+  getStats,
   listBooks,
   listOptions,
   listUnresolved,
@@ -26,6 +27,13 @@ import {
 import { canonicalizeIsbn, isbn13ToIsbn10 } from "./isbn.js";
 import { LookupQueue } from "./lookup_queue.js";
 import { IsbnScanner } from "./scanner.js";
+import {
+  prepareDimensionSeries,
+  renderBarChart,
+  renderDonutChart,
+  renderHorizontalChart,
+  renderStatsKpis,
+} from "./stats_view.js";
 
 const STATUS_LABELS = {
   unread: "买未读",
@@ -48,7 +56,31 @@ const BATCH_CLEAR = "__clear__";
 
 const state = {
   activeTab: "scan",
+  previousNonSettingsTab: "scan",
   books: [],
+  statsData: null,
+  statsReqSeq: 0,
+  statsDimension: "owner",
+  statsChartTypeByDim: {
+    owner: "horizontal",
+    shelf: "horizontal",
+    rating: "bar",
+    status: "donut",
+  },
+  statsRatingGranularity: "coarse",
+  statsIncludeUnrated: true,
+  statsFilterOwner: "",
+  statsFilterShelf: "",
+  statsFilterStatus: "",
+  statsFilterTag: "",
+  statsFilterRatingPreset: "",
+  statsAppliedFilters: {
+    owner: "",
+    shelf: "",
+    status: "",
+    tag: "",
+    ratingPreset: "",
+  },
   shelves: [],
   owners: [],
   sellReasons: [],
@@ -69,6 +101,7 @@ const state = {
   filterRatingPreset: "",
   filterRatingMin: "",
   filterRatingMax: "",
+  filterRatingLt: "",
   lastValidRatingParams: {},
   ratingTimer: null,
   batchMode: false,
@@ -113,9 +146,12 @@ const els = {
     scan: document.getElementById("tab-scan"),
     shelf: document.getElementById("tab-shelf"),
     pending: document.getElementById("tab-pending"),
+    stats: document.getElementById("tab-stats"),
     settings: document.getElementById("tab-settings"),
   },
   navButtons: document.querySelectorAll("[data-tab]"),
+  btnHeaderSettings: document.getElementById("btn-header-settings"),
+  btnSettingsBack: document.getElementById("btn-settings-back"),
   headerCount: document.getElementById("header-count"),
   headerPendingCount: document.getElementById("header-pending-count"),
   mobilePendingCount: document.getElementById("mobile-pending-count"),
@@ -180,6 +216,27 @@ const els = {
   pendingStatusChips: document.querySelectorAll("#pending-status-chips .chip"),
   pendingList: document.getElementById("pending-list"),
   pendingEmpty: document.getElementById("pending-empty"),
+
+  statsScopeSummary: document.getElementById("stats-scope-summary"),
+  btnStatsReset: document.getElementById("btn-stats-reset"),
+  btnStatsOpenShelf: document.getElementById("btn-stats-open-shelf"),
+  statsOwnerFilter: document.getElementById("stats-owner-filter"),
+  statsShelfFilter: document.getElementById("stats-shelf-filter"),
+  statsStatusFilter: document.getElementById("stats-status-filter"),
+  statsTagFilter: document.getElementById("stats-tag-filter"),
+  statsRatingFilter: document.getElementById("stats-rating-filter"),
+  statsActiveFilters: document.getElementById("stats-active-filters"),
+  statsEmptyLibrary: document.getElementById("stats-empty-library"),
+  btnStatsGoScan: document.getElementById("btn-stats-go-scan"),
+  statsContent: document.getElementById("stats-content"),
+  statsKpiGrid: document.getElementById("stats-kpi-grid"),
+  statsDimButtons: document.querySelectorAll("#stats-dim-tabs [data-stats-dim]"),
+  statsChartButtons: document.querySelectorAll("#stats-chart-tabs [data-chart-type]"),
+  statsRatingControls: document.getElementById("stats-rating-controls"),
+  statsGranularityButtons: document.querySelectorAll("#stats-rating-controls [data-granularity]"),
+  statsIncludeUnrated: document.getElementById("stats-include-unrated"),
+  statsChartCaption: document.getElementById("stats-chart-caption"),
+  statsChartStage: document.getElementById("stats-chart-stage"),
 
   viewfinderWrap: document.getElementById("viewfinder-wrap"),
   videoEl: document.getElementById("scanner-video"),
@@ -675,6 +732,11 @@ function jumpToShelfFilter({
   sellReason = "",
   shelf = undefined,
   owner = undefined,
+  tag = "",
+  ratingPreset = "",
+  ratingMin = "",
+  ratingMax = "",
+  ratingLt = "",
   enterBatch = false,
 } = {}) {
   if (state.ratingTimer) {
@@ -688,16 +750,24 @@ function jumpToShelfFilter({
     c.classList.toggle("is-active", (c.dataset.status || "") === state.filterStatus);
   });
   state.filterSellReason = state.filterStatus === "read_sell" ? (sellReason || "") : "";
-  state.filterTag = "";
-  els.tagFilter.value = "";
-  state.filterRatingPreset = "";
-  state.filterRatingMin = "";
-  state.filterRatingMax = "";
-  state.lastValidRatingParams = {};
-  els.ratingFilter.value = "";
-  els.ratingMinInput.value = "";
-  els.ratingMaxInput.value = "";
-  els.ratingCustomRow.classList.add("is-hidden");
+  state.filterTag = tag || "";
+  els.tagFilter.value = state.filterTag;
+  state.filterRatingPreset = ratingPreset || "";
+  state.filterRatingMin = state.filterRatingPreset === "custom" ? String(ratingMin ?? "") : "";
+  state.filterRatingLt = state.filterRatingPreset === "custom" ? String(ratingLt ?? "") : "";
+  state.filterRatingMax =
+    state.filterRatingPreset === "custom" && !state.filterRatingLt
+      ? String(ratingMax ?? "")
+      : "";
+  const ratingBuilt = buildRatingQueryParams({ showError: false });
+  state.lastValidRatingParams = ratingBuilt.ok ? ratingBuilt.params : {};
+  els.ratingFilter.value = state.filterRatingPreset;
+  els.ratingMinInput.value = state.filterRatingMin;
+  els.ratingMaxInput.value = state.filterRatingMax;
+  els.ratingMaxInput.placeholder = state.filterRatingLt
+    ? `< ${state.filterRatingLt}（开区间）`
+    : "最高分 (0-10)";
+  els.ratingCustomRow.classList.toggle("is-hidden", state.filterRatingPreset !== "custom");
   state.filterShelf = shelf !== undefined ? shelf : "";
   state.filterOwner = owner !== undefined ? owner : "";
   state.batchMode = Boolean(enterBatch);
@@ -1150,6 +1220,12 @@ async function applyBatchUpdate() {
 }
 
 function switchTab(tab) {
+  if (state.activeTab === "stats" && tab !== "stats") {
+    state.statsReqSeq += 1;
+  }
+  if (tab !== "settings") {
+    state.previousNonSettingsTab = tab;
+  }
   state.activeTab = tab;
   Object.entries(els.tabPanels).forEach(([key, panel]) => {
     panel.classList.toggle("is-active", key === tab);
@@ -1169,6 +1245,11 @@ function switchTab(tab) {
       scanner.pause();
     }
     refreshUnresolved();
+  } else if (tab === "stats") {
+    if (scanner.running && !scanner.paused) {
+      scanner.pause();
+    }
+    refreshStats();
   } else if (tab === "settings") {
     if (scanner.running && !scanner.paused) {
       scanner.pause();
@@ -1249,26 +1330,30 @@ function updateOwners(owners) {
   return filterInvalidated;
 }
 
-function buildRatingQueryParams({ showError = true } = {}) {
-  const preset = state.filterRatingPreset || "";
-  if (!preset) {
-    return { ok: true, params: {} };
-  }
-  if (preset === "unrated") {
-    return { ok: true, params: { unrated: true } };
-  }
+function parseRatingPresetToParams(preset) {
+  if (!preset) return {};
+  if (preset === "rated") return { unrated: false };
+  if (preset === "unrated") return { unrated: true };
   if (preset.startsWith("gte:")) {
     const val = Number(preset.slice(4));
     if (Number.isFinite(val) && val >= 0 && val <= 10) {
-      return { ok: true, params: { rating_min: val } };
+      return { rating_min: val };
     }
-    return { ok: true, params: {} };
+    return {};
   }
   if (preset.startsWith("lt:")) {
     const val = Number(preset.slice(3));
     if (Number.isFinite(val) && val > 0 && val <= 10) {
-      return { ok: true, params: { rating_lt: val } };
+      return { rating_lt: val };
     }
+    return {};
+  }
+  return {};
+}
+
+function buildRatingQueryParams({ showError = true } = {}) {
+  const preset = state.filterRatingPreset || "";
+  if (!preset) {
     return { ok: true, params: {} };
   }
   if (preset === "custom") {
@@ -1280,8 +1365,9 @@ function buildRatingQueryParams({ showError = true } = {}) {
       return num;
     };
     const minVal = parseBound(state.filterRatingMin);
-    const maxVal = parseBound(state.filterRatingMax);
-    if (Number.isNaN(minVal) || Number.isNaN(maxVal)) {
+    const ltVal = parseBound(state.filterRatingLt);
+    const maxVal = ltVal !== null ? null : parseBound(state.filterRatingMax);
+    if (Number.isNaN(minVal) || Number.isNaN(maxVal) || Number.isNaN(ltVal)) {
       if (showError) showToast("豆瓣评分需在 0 到 10 之间");
       return { ok: false, params: {} };
     }
@@ -1289,12 +1375,369 @@ function buildRatingQueryParams({ showError = true } = {}) {
       if (showError) showToast("最低评分不能高于最高评分");
       return { ok: false, params: {} };
     }
+    if (minVal !== null && ltVal !== null && minVal >= ltVal) {
+      if (showError) showToast("最低评分需低于上限评分");
+      return { ok: false, params: {} };
+    }
     const params = {};
     if (minVal !== null) params.rating_min = minVal;
-    if (maxVal !== null) params.rating_max = maxVal;
+    if (ltVal !== null && ltVal > 0) params.rating_lt = ltVal;
+    else if (maxVal !== null) params.rating_max = maxVal;
     return { ok: true, params };
   }
-  return { ok: true, params: {} };
+  return { ok: true, params: parseRatingPresetToParams(preset) };
+}
+
+const STATS_RATING_PRESET_LABELS = {
+  rated: "仅已评分",
+  unrated: "暂无评分",
+  "gte:9": "豆瓣 9.0+",
+  "gte:8.5": "豆瓣 8.5+",
+  "gte:8": "豆瓣 8.0+",
+  "gte:7": "豆瓣 7.0+",
+  "lt:8": "豆瓣 8.0 以下",
+  "lt:7": "豆瓣 7.0 以下",
+  "lt:6": "豆瓣 6.0 以下",
+};
+
+function hasStatsFilters() {
+  return Boolean(
+    state.statsFilterOwner ||
+    state.statsFilterShelf ||
+    state.statsFilterStatus ||
+    state.statsFilterTag ||
+    state.statsFilterRatingPreset
+  );
+}
+
+function getActiveStatsFilterEntries(filters = state.statsAppliedFilters) {
+  const entries = [];
+  if (filters.owner) {
+    entries.push({
+      key: "owner",
+      label: `主人：${filters.owner === UNASSIGNED_FILTER ? "未设置主人" : filters.owner}`,
+    });
+  }
+  if (filters.shelf) {
+    entries.push({
+      key: "shelf",
+      label: `书架：${filters.shelf === UNASSIGNED_FILTER ? "未设置书架" : filters.shelf}`,
+    });
+  }
+  if (filters.status) {
+    entries.push({
+      key: "status",
+      label: `状态：${STATUS_LABELS[filters.status] || filters.status}`,
+    });
+  }
+  if (filters.tag) {
+    entries.push({
+      key: "tag",
+      label: `标签：${filters.tag}`,
+    });
+  }
+  if (filters.ratingPreset) {
+    entries.push({
+      key: "rating",
+      label: `评分：${STATS_RATING_PRESET_LABELS[filters.ratingPreset] || filters.ratingPreset}`,
+    });
+  }
+  return entries;
+}
+
+function syncStatsFilterSelectsFromState() {
+  if (els.statsOwnerFilter) els.statsOwnerFilter.value = state.statsFilterOwner || "";
+  if (els.statsShelfFilter) els.statsShelfFilter.value = state.statsFilterShelf || "";
+  if (els.statsStatusFilter) els.statsStatusFilter.value = state.statsFilterStatus || "";
+  if (els.statsTagFilter) els.statsTagFilter.value = state.statsFilterTag || "";
+  if (els.statsRatingFilter) els.statsRatingFilter.value = state.statsFilterRatingPreset || "";
+}
+
+function syncStatsFilterOptions(data) {
+  let invalidated = false;
+  const owners = Array.isArray(data?.owners) ? data.owners : [];
+  const shelves = Array.isArray(data?.shelves) ? data.shelves : [];
+  const tags = Array.isArray(data?.tags) ? data.tags : [];
+
+  const fillOptionFilter = (selectEl, list, currentVal, allLabel, unassignedLabel) => {
+    selectEl.innerHTML = "";
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = allLabel;
+    selectEl.appendChild(allOpt);
+    const noneOpt = document.createElement("option");
+    noneOpt.value = UNASSIGNED_FILTER;
+    noneOpt.textContent = unassignedLabel;
+    selectEl.appendChild(noneOpt);
+    for (const item of list) {
+      const opt = document.createElement("option");
+      opt.value = item;
+      opt.textContent = item;
+      selectEl.appendChild(opt);
+    }
+    const valid = !currentVal || currentVal === UNASSIGNED_FILTER || list.includes(currentVal);
+    if (!valid) {
+      selectEl.value = "";
+      return true;
+    }
+    selectEl.value = currentVal || "";
+    return false;
+  };
+
+  if (fillOptionFilter(els.statsOwnerFilter, owners, state.statsFilterOwner, "全部主人", "未设置主人")) {
+    state.statsFilterOwner = "";
+    invalidated = true;
+  }
+  if (fillOptionFilter(els.statsShelfFilter, shelves, state.statsFilterShelf, "全部书架", "未设置书架")) {
+    state.statsFilterShelf = "";
+    invalidated = true;
+  }
+
+  const prevTag = state.statsFilterTag;
+  els.statsTagFilter.innerHTML = `<option value="">全部标签</option>`;
+  const tagNames = new Set();
+  for (const item of tags) {
+    tagNames.add(item.name);
+    const opt = document.createElement("option");
+    opt.value = item.name;
+    opt.textContent = `${item.name} (${item.count})`;
+    els.statsTagFilter.appendChild(opt);
+  }
+  if (prevTag && !tagNames.has(prevTag)) {
+    state.statsFilterTag = "";
+    invalidated = true;
+  }
+  els.statsTagFilter.value = state.statsFilterTag || "";
+  els.statsStatusFilter.value = state.statsFilterStatus || "";
+  els.statsRatingFilter.value = state.statsFilterRatingPreset || "";
+  return invalidated;
+}
+
+function drillDownFromStats(overrides = {}) {
+  const base = state.statsAppliedFilters;
+  const next = {
+    owner: base.owner || "",
+    shelf: base.shelf || "",
+    status: base.status || "",
+    tag: base.tag || "",
+    ratingPreset: base.ratingPreset || "",
+    ratingMin: "",
+    ratingMax: "",
+    ratingLt: "",
+    ...overrides,
+  };
+  jumpToShelfFilter(next);
+}
+
+function buildRatingDrillDown(bucket, activePreset = state.statsAppliedFilters.ratingPreset) {
+  if (bucket.is_unrated) {
+    return { ratingPreset: "unrated", ratingMin: "", ratingMax: "", ratingLt: "" };
+  }
+  const activeBounds = parseRatingPresetToParams(activePreset);
+  let minBound = bucket.rating_min != null ? Number(bucket.rating_min) : null;
+  if (activeBounds.rating_min != null) {
+    minBound = minBound != null ? Math.max(minBound, Number(activeBounds.rating_min)) : Number(activeBounds.rating_min);
+  }
+  let ltBound = bucket.rating_lt != null ? Number(bucket.rating_lt) : null;
+  if (activeBounds.rating_lt != null) {
+    ltBound = ltBound != null ? Math.min(ltBound, Number(activeBounds.rating_lt)) : Number(activeBounds.rating_lt);
+  }
+
+  if (minBound === null && ltBound === 6) {
+    return { ratingPreset: "lt:6", ratingMin: "", ratingMax: "", ratingLt: "" };
+  }
+  if (minBound === 9 && ltBound === null) {
+    return { ratingPreset: "gte:9", ratingMin: "", ratingMax: "", ratingLt: "" };
+  }
+  return {
+    ratingPreset: "custom",
+    ratingMin: minBound != null ? String(minBound) : "",
+    ratingMax: "",
+    ratingLt: ltBound != null ? String(ltBound) : "",
+  };
+}
+
+function renderStats() {
+  const data = state.statsData;
+  if (!data) return;
+  const overview = data.overview || { library_total: 0, total: 0, rated_count: 0, unrated_count: 0 };
+  const activeEntries = getActiveStatsFilterEntries(state.statsAppliedFilters);
+  const filtered = activeEntries.length > 0;
+
+  if (els.btnStatsReset) {
+    els.btnStatsReset.disabled = !filtered;
+  }
+  if (els.btnStatsOpenShelf) {
+    els.btnStatsOpenShelf.disabled = Number(overview.total || 0) === 0;
+  }
+
+  if (Number(overview.library_total || 0) === 0) {
+    els.statsScopeSummary.textContent = "书库暂时还是空的";
+    els.statsEmptyLibrary.classList.remove("is-hidden");
+    els.statsContent.classList.add("is-hidden");
+    els.statsActiveFilters.classList.add("is-hidden");
+    els.statsActiveFilters.innerHTML = "";
+    return;
+  }
+
+  els.statsEmptyLibrary.classList.add("is-hidden");
+  els.statsContent.classList.remove("is-hidden");
+
+  if (filtered) {
+    els.statsScopeSummary.textContent = `当前筛选匹配 ${overview.total} / 全库 ${overview.library_total} 本`;
+    els.statsActiveFilters.classList.remove("is-hidden");
+    els.statsActiveFilters.innerHTML = activeEntries.map((entry) => `
+      <button type="button" class="stats-filter-chip" data-clear-stats-filter="${escapeHtml(entry.key)}" title="移除该筛选">
+        <span>${escapeHtml(entry.label)}</span>
+        <span aria-hidden="true">&times;</span>
+      </button>
+    `).join("");
+    els.statsActiveFilters.querySelectorAll("[data-clear-stats-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.clearStatsFilter;
+        state.statsFilterOwner = state.statsAppliedFilters.owner;
+        state.statsFilterShelf = state.statsAppliedFilters.shelf;
+        state.statsFilterStatus = state.statsAppliedFilters.status;
+        state.statsFilterTag = state.statsAppliedFilters.tag;
+        state.statsFilterRatingPreset = state.statsAppliedFilters.ratingPreset;
+        if (key === "owner") state.statsFilterOwner = "";
+        else if (key === "shelf") state.statsFilterShelf = "";
+        else if (key === "status") state.statsFilterStatus = "";
+        else if (key === "tag") state.statsFilterTag = "";
+        else if (key === "rating") state.statsFilterRatingPreset = "";
+        syncStatsFilterSelectsFromState();
+        refreshStats();
+      });
+    });
+  } else {
+    els.statsScopeSummary.textContent = `全库共 ${overview.library_total} 本藏书（已评分 ${overview.rated_count} 本，暂无评分 ${overview.unrated_count} 本）`;
+    els.statsActiveFilters.classList.add("is-hidden");
+    els.statsActiveFilters.innerHTML = "";
+  }
+
+  renderStatsKpis(els.statsKpiGrid, overview, {
+    hasFilters: filtered,
+    onClickUnrated: () => drillDownFromStats({ ratingPreset: "unrated", ratingMin: "", ratingMax: "", ratingLt: "" }),
+  });
+
+  const dim = state.statsDimension;
+  const chartType = state.statsChartTypeByDim[dim] || "bar";
+
+  els.statsDimButtons.forEach((btn) => {
+    const active = btn.dataset.statsDim === dim;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  els.statsChartButtons.forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.chartType === chartType);
+  });
+
+  const isRating = dim === "rating";
+  els.statsRatingControls.classList.toggle("is-hidden", !isRating);
+  els.statsGranularityButtons.forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.granularity === state.statsRatingGranularity);
+  });
+  els.statsIncludeUnrated.checked = state.statsIncludeUnrated;
+
+  const series = prepareDimensionSeries(data, {
+    dimension: dim,
+    ratingGranularity: state.statsRatingGranularity,
+    includeUnrated: state.statsIncludeUnrated,
+  });
+
+  const dimCaptionMap = {
+    owner: "按主人分布（含「未设置主人」，每组均分仅按已评分计算）",
+    shelf: "按书架分布（含「未设置书架」，每组均分仅按已评分计算）",
+    status: "按阅读状态分布（每组均分仅按已评分计算）",
+  };
+  if (isRating) {
+    const bucketLabel = state.statsRatingGranularity === "fine" ? "0.5 分精细档" : "1 分常规档";
+    const scopeLabel = state.statsIncludeUnrated
+      ? "百分比按当前筛选全部藏书计算"
+      : `已隐藏 ${overview.unrated_count} 本暂无评分书，百分比按已评分藏书计算`;
+    els.statsChartCaption.textContent = `豆瓣评分分布（${bucketLabel}）· ${scopeLabel}`;
+  } else {
+    els.statsChartCaption.textContent = dimCaptionMap[dim] || "";
+  }
+
+  const onDrillDown = (item) => {
+    if (dim === "owner") drillDownFromStats({ owner: item.key });
+    else if (dim === "shelf") drillDownFromStats({ shelf: item.key });
+    else if (dim === "status") drillDownFromStats({ status: item.key });
+    else if (dim === "rating") drillDownFromStats(buildRatingDrillDown(item, state.statsAppliedFilters.ratingPreset));
+  };
+  const onRestoreUnrated = () => {
+    state.statsIncludeUnrated = true;
+    renderStats();
+  };
+
+  if (chartType === "donut") {
+    renderDonutChart(els.statsChartStage, series, { onDrillDown, onRestoreUnrated });
+  } else if (chartType === "horizontal") {
+    renderHorizontalChart(els.statsChartStage, series, { onDrillDown, onRestoreUnrated });
+  } else {
+    renderBarChart(els.statsChartStage, series, { onDrillDown, onRestoreUnrated });
+  }
+}
+
+async function refreshStats({ retried = false } = {}) {
+  const seq = ++state.statsReqSeq;
+  const requestedFilters = {
+    owner: state.statsFilterOwner || "",
+    shelf: state.statsFilterShelf || "",
+    status: state.statsFilterStatus || "",
+    tag: state.statsFilterTag || "",
+    ratingPreset: state.statsFilterRatingPreset || "",
+  };
+  try {
+    const ratingParams = parseRatingPresetToParams(requestedFilters.ratingPreset);
+    const data = await getStats({
+      owner: requestedFilters.owner,
+      shelf: requestedFilters.shelf,
+      status: requestedFilters.status,
+      tag: requestedFilters.tag,
+      ...ratingParams,
+    });
+    if (seq !== state.statsReqSeq || state.activeTab !== "stats") return;
+    const invalidated = syncStatsFilterOptions(data);
+    if (invalidated && !retried) {
+      refreshStats({ retried: true });
+      return;
+    }
+    state.statsFilterOwner = requestedFilters.owner;
+    state.statsFilterShelf = requestedFilters.shelf;
+    state.statsFilterStatus = requestedFilters.status;
+    state.statsFilterTag = requestedFilters.tag;
+    state.statsFilterRatingPreset = requestedFilters.ratingPreset;
+    if (invalidated && retried) {
+      state.statsFilterOwner = els.statsOwnerFilter.value || "";
+      state.statsFilterShelf = els.statsShelfFilter.value || "";
+      state.statsFilterTag = els.statsTagFilter.value || "";
+    }
+    state.statsAppliedFilters = {
+      owner: state.statsFilterOwner,
+      shelf: state.statsFilterShelf,
+      status: state.statsFilterStatus,
+      tag: state.statsFilterTag,
+      ratingPreset: state.statsFilterRatingPreset,
+    };
+    syncStatsFilterSelectsFromState();
+    state.statsData = data;
+    if (data?.overview?.library_total != null) {
+      els.headerCount.textContent = String(data.overview.library_total);
+    }
+    renderStats();
+  } catch (err) {
+    if (seq === state.statsReqSeq && state.activeTab === "stats") {
+      state.statsFilterOwner = state.statsAppliedFilters.owner;
+      state.statsFilterShelf = state.statsAppliedFilters.shelf;
+      state.statsFilterStatus = state.statsAppliedFilters.status;
+      state.statsFilterTag = state.statsAppliedFilters.tag;
+      state.statsFilterRatingPreset = state.statsAppliedFilters.ratingPreset;
+      syncStatsFilterSelectsFromState();
+      showToast(`加载统计失败：${err.message}`);
+    }
+  }
 }
 
 function renderSellReasonFilterRow() {
@@ -1524,6 +1967,9 @@ async function refreshBooks({ fromRatingInput = false } = {}) {
     }
     renderBooks();
     updateBatchUI();
+    if (state.activeTab === "stats") {
+      refreshStats();
+    }
   } catch (err) {
     if (seq === state.booksReqSeq) {
       showToast(`加载书库失败：${err.message}`);
@@ -2556,9 +3002,84 @@ async function processLookupItem(item) {
 
 function bindEvents() {
   els.navButtons.forEach((btn) => {
-    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    btn.addEventListener("click", () => {
+      const targetTab = btn.dataset.tab;
+      if (targetTab === "settings" && state.activeTab === "settings") {
+        switchTab(state.previousNonSettingsTab || "scan");
+        return;
+      }
+      switchTab(targetTab);
+    });
+  });
+  els.btnSettingsBack?.addEventListener("click", () => {
+    switchTab(state.previousNonSettingsTab || "scan");
   });
   els.btnEmptyGoScan.addEventListener("click", () => switchTab("scan"));
+  els.btnStatsGoScan?.addEventListener("click", () => switchTab("scan"));
+
+  els.statsOwnerFilter?.addEventListener("change", () => {
+    state.statsFilterOwner = els.statsOwnerFilter.value;
+    refreshStats();
+  });
+  els.statsShelfFilter?.addEventListener("change", () => {
+    state.statsFilterShelf = els.statsShelfFilter.value;
+    refreshStats();
+  });
+  els.statsStatusFilter?.addEventListener("change", () => {
+    state.statsFilterStatus = els.statsStatusFilter.value;
+    refreshStats();
+  });
+  els.statsTagFilter?.addEventListener("change", () => {
+    state.statsFilterTag = els.statsTagFilter.value;
+    refreshStats();
+  });
+  els.statsRatingFilter?.addEventListener("change", () => {
+    state.statsFilterRatingPreset = els.statsRatingFilter.value;
+    refreshStats();
+  });
+  els.btnStatsReset?.addEventListener("click", () => {
+    state.statsFilterOwner = "";
+    state.statsFilterShelf = "";
+    state.statsFilterStatus = "";
+    state.statsFilterTag = "";
+    state.statsFilterRatingPreset = "";
+    syncStatsFilterSelectsFromState();
+    refreshStats();
+  });
+  els.btnStatsOpenShelf?.addEventListener("click", () => {
+    drillDownFromStats();
+  });
+  els.statsDimButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextDim = btn.dataset.statsDim;
+      if (nextDim && nextDim !== state.statsDimension) {
+        state.statsDimension = nextDim;
+        renderStats();
+      }
+    });
+  });
+  els.statsChartButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextType = btn.dataset.chartType;
+      if (nextType) {
+        state.statsChartTypeByDim[state.statsDimension] = nextType;
+        renderStats();
+      }
+    });
+  });
+  els.statsGranularityButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextGranularity = btn.dataset.granularity;
+      if (nextGranularity && nextGranularity !== state.statsRatingGranularity) {
+        state.statsRatingGranularity = nextGranularity;
+        renderStats();
+      }
+    });
+  });
+  els.statsIncludeUnrated?.addEventListener("change", () => {
+    state.statsIncludeUnrated = Boolean(els.statsIncludeUnrated.checked);
+    renderStats();
+  });
 
   document.querySelectorAll("[data-close-modal]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -3027,9 +3548,11 @@ function bindEvents() {
     }
     state.filterRatingMin = "";
     state.filterRatingMax = "";
+    state.filterRatingLt = "";
     state.lastValidRatingParams = {};
     els.ratingMinInput.value = "";
     els.ratingMaxInput.value = "";
+    els.ratingMaxInput.placeholder = "最高分 (0-10)";
     refreshBooks();
   });
 
@@ -3047,6 +3570,8 @@ function bindEvents() {
   });
 
   els.ratingMaxInput.addEventListener("input", () => {
+    state.filterRatingLt = "";
+    els.ratingMaxInput.placeholder = "最高分 (0-10)";
     state.filterRatingMax = els.ratingMaxInput.value;
     scheduleCustomRatingRefresh();
   });
@@ -3058,9 +3583,11 @@ function bindEvents() {
     }
     state.filterRatingMin = "";
     state.filterRatingMax = "";
+    state.filterRatingLt = "";
     state.lastValidRatingParams = {};
     els.ratingMinInput.value = "";
     els.ratingMaxInput.value = "";
+    els.ratingMaxInput.placeholder = "最高分 (0-10)";
     refreshBooks({ fromRatingInput: true });
   });
 

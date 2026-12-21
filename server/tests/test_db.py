@@ -947,3 +947,174 @@ def test_list_books_douban_rating_and_sell_reason_filters(tmp_path):
         }
     finally:
         repo.close()
+
+
+def test_get_statistics_groups_ratings_and_filters(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        # Empty library
+        empty = repo.get_statistics()
+        assert empty["overview"] == {
+            "library_total": 0,
+            "total": 0,
+            "rated_count": 0,
+            "unrated_count": 0,
+            "rated_ratio": 0.0,
+            "avg_rating": None,
+            "median_rating": None,
+            "min_rating": None,
+            "max_rating": None,
+        }
+        assert empty["by_owner"] == []
+        assert empty["by_shelf"] == []
+        assert empty["by_status"] == []
+        assert empty["by_rating_coarse"][-1]["key"] == "unrated"
+        assert empty["by_rating_coarse"][-1]["count"] == 0
+        assert len(empty["by_rating_fine"]) == 10  # 9 rated buckets + unrated
+
+        samples = [
+            ("9780000001001", "A", "客厅", "unread", 5.9, ["文学"]),
+            ("9780000001002", "A", "客厅", "reading", 6.0, ["文学"]),
+            ("9780000001003", "A", "书房", "read_keep", 6.4, ["历史"]),
+            ("9780000001004", "A", "书房", "read_sell", 6.5, ["文学"]),
+            ("9780000001005", "B", "客厅", "collect", 7.0, ["科学"]),
+            ("9780000001006", "B", None, "unread", 8.0, ["科学"]),
+            ("9780000001007", "B", "   ", "read_keep", 8.5, ["文学"]),
+            ("9780000001008", None, "客厅", "unread", 8.9, ["技术"]),
+            ("9780000001009", "   ", "客厅", "read_keep", 9.0, ["技术"]),
+            ("9780000001010", "A", "客厅", "read_keep", 9.5, ["文学", "经典"]),
+            ("9780000001011", "A", "书房", "unread", None, ["文学"]),
+            ("9780000001012", None, None, "unread", None, []),
+        ]
+        for isbn, owner, shelf, status, rating, tags in samples:
+            repo.create(
+                {
+                    "isbn": isbn,
+                    "title": f"Book {isbn}",
+                    "owner": owner,
+                    "shelf": shelf,
+                    "status": status,
+                    "douban_rating": rating,
+                    "tags": tags,
+                }
+            )
+
+        full = repo.get_statistics()
+        ov = full["overview"]
+        assert ov["library_total"] == 12
+        assert ov["total"] == 12
+        assert ov["rated_count"] == 10
+        assert ov["unrated_count"] == 2
+        assert ov["rated_ratio"] == round(10 / 12, 4)
+        assert ov["avg_rating"] == 7.57
+        assert ov["median_rating"] == 7.5
+        assert ov["min_rating"] == 5.9
+        assert ov["max_rating"] == 9.5
+
+        # Unassigned is placed at the end for both owner and shelf
+        owners = full["by_owner"]
+        assert [o["key"] for o in owners] == ["A", "B", UNASSIGNED_FILTER]
+        assert owners[0]["count"] == 6
+        assert owners[0]["rated_count"] == 5
+        assert owners[0]["unrated_count"] == 1
+        assert owners[0]["avg_rating"] == 6.86
+        assert owners[2]["label"] == "未设置主人"
+        assert owners[2]["is_unassigned"] is True
+        assert owners[2]["count"] == 3
+
+        shelves = full["by_shelf"]
+        assert [s["key"] for s in shelves] == ["客厅", "书房", UNASSIGNED_FILTER]
+        assert shelves[2]["label"] == "未设置书架"
+        assert shelves[2]["count"] == 3
+
+        # Status ordering matches fixed order
+        assert [st["key"] for st in full["by_status"]] == [
+            "unread",
+            "reading",
+            "read_keep",
+            "read_sell",
+            "collect",
+        ]
+
+        coarse = {b["key"]: b for b in full["by_rating_coarse"]}
+        assert coarse["lt_6"]["count"] == 1
+        assert coarse["6_7"]["count"] == 3
+        assert coarse["7_8"]["count"] == 1
+        assert coarse["8_9"]["count"] == 3
+        assert coarse["gte_9"]["count"] == 2
+        assert coarse["unrated"]["count"] == 2
+        assert coarse["gte_9"]["ratio"] == round(2 / 12, 4)
+        assert coarse["gte_9"]["rated_ratio"] == round(2 / 10, 4)
+        assert coarse["unrated"]["rated_ratio"] == 0.0
+
+        fine = {b["key"]: b for b in full["by_rating_fine"]}
+        assert fine["lt_6"]["count"] == 1
+        assert fine["6.0_6.5"]["count"] == 2
+        assert fine["6.5_7.0"]["count"] == 1
+        assert fine["7.0_7.5"]["count"] == 1
+        assert fine["7.5_8.0"]["count"] == 0
+        assert fine["8.0_8.5"]["count"] == 1
+        assert fine["8.5_9.0"]["count"] == 2
+        assert fine["9.0_9.5"]["count"] == 1
+        assert fine["gte_9.5"]["count"] == 1
+        assert fine["unrated"]["count"] == 2
+
+        # Combined filters: owner=A rating stats
+        owner_a = repo.get_statistics(owner="A")
+        assert owner_a["overview"]["library_total"] == 12
+        assert owner_a["overview"]["total"] == 6
+        assert owner_a["overview"]["rated_count"] == 5
+        assert owner_a["overview"]["unrated_count"] == 1
+        assert owner_a["overview"]["avg_rating"] == 6.86
+        assert owner_a["overview"]["median_rating"] == 6.4
+
+        # Filter by unassigned owner
+        unassigned_owner = repo.get_statistics(owner=UNASSIGNED_FILTER)
+        assert unassigned_owner["overview"]["total"] == 3
+
+        # Filter by shelf + status
+        combo = repo.get_statistics(shelf="客厅", status="unread")
+        assert combo["overview"]["total"] == 2
+
+        # Filter by tag
+        by_tag = repo.get_statistics(tag="经典")
+        assert by_tag["overview"]["total"] == 1
+        assert by_tag["overview"]["avg_rating"] == 9.5
+
+        # Filter unrated=False
+        rated_only = repo.get_statistics(unrated=False)
+        assert rated_only["overview"]["total"] == 10
+        assert rated_only["overview"]["unrated_count"] == 0
+
+        # Filter rating_min=8.0
+        high_rating = repo.get_statistics(rating_min=8.0)
+        assert high_rating["overview"]["total"] == 5
+        assert high_rating["overview"]["unrated_count"] == 0
+    finally:
+        repo.close()
+
+
+def test_get_statistics_snapshot_returns_facets_in_single_call(tmp_path):
+    repo = BookRepository(tmp_path / "library.db")
+    try:
+        repo.create(
+            {
+                "isbn": "9780000002001",
+                "title": "Snapshot Book",
+                "owner": "爸爸",
+                "shelf": "书房",
+                "status": "read_sell",
+                "sell_reason": "重复购买",
+                "douban_rating": 8.6,
+                "tags": ["经典"],
+            }
+        )
+        snap = repo.get_statistics_snapshot(owner="爸爸")
+        assert snap["overview"]["library_total"] == 1
+        assert snap["overview"]["total"] == 1
+        assert snap["owners"] == ["爸爸"]
+        assert snap["shelves"] == ["书房"]
+        assert "重复购买" in snap["sell_reasons"]
+        assert snap["tags"] == [{"name": "经典", "count": 1}]
+    finally:
+        repo.close()

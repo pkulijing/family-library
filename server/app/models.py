@@ -529,6 +529,59 @@ class OpenLibraryTestResponse(BaseModel):
     sample_title: str | None = None
 
 
+class StatsOverviewOut(BaseModel):
+    library_total: int = 0
+    total: int = 0
+    rated_count: int = 0
+    unrated_count: int = 0
+    rated_ratio: float = 0.0
+    avg_rating: float | None = None
+    median_rating: float | None = None
+    min_rating: float | None = None
+    max_rating: float | None = None
+
+
+class StatGroupItemOut(BaseModel):
+    key: str
+    label: str
+    count: int = 0
+    ratio: float = 0.0
+    rated_count: int = 0
+    unrated_count: int = 0
+    avg_rating: float | None = None
+    is_unassigned: bool = False
+
+
+class StatRatingBucketOut(BaseModel):
+    key: str
+    label: str
+    count: int = 0
+    ratio: float = 0.0
+    rated_ratio: float = 0.0
+    is_unrated: bool = False
+    rating_min: float | None = None
+    rating_max: float | None = None
+    rating_lt: float | None = None
+
+
+class TagCountOut(BaseModel):
+    name: str
+    count: int
+
+
+class StatsResponseOut(BaseModel):
+    overview: StatsOverviewOut
+    by_owner: list[StatGroupItemOut] = Field(default_factory=list)
+    by_shelf: list[StatGroupItemOut] = Field(default_factory=list)
+    by_status: list[StatGroupItemOut] = Field(default_factory=list)
+    by_rating_coarse: list[StatRatingBucketOut] = Field(default_factory=list)
+    by_rating_fine: list[StatRatingBucketOut] = Field(default_factory=list)
+    shelves: list[str] = Field(default_factory=list)
+    owners: list[str] = Field(default_factory=list)
+    sell_reasons: list[str] = Field(default_factory=list)
+    tags: list[TagCountOut] = Field(default_factory=list)
+
+
 def row_to_option_out(row: dict) -> OptionOut:
     return OptionOut(
         id=row["id"],

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import statistics
 import threading
 import time
 from pathlib import Path
@@ -22,6 +23,32 @@ class _CoverRemover(Protocol):
 _UNSET: Any = object()
 _OPTION_CATEGORIES = frozenset({"shelf", "owner", "sell_reason"})
 _UNRESOLVED_OPTION_CATEGORIES = frozenset({"shelf", "owner"})
+_STATUS_ORDER: tuple[str, ...] = ("unread", "reading", "read_keep", "read_sell", "collect")
+_STATUS_LABELS: dict[str, str] = {
+    "unread": "买未读",
+    "reading": "在读",
+    "read_keep": "读过收藏",
+    "read_sell": "待出售",
+    "collect": "收藏不读",
+}
+_COARSE_RATING_BUCKETS: tuple[tuple[str, str, float | None, float | None, float | None], ...] = (
+    ("lt_6", "6.0 以下", None, 5.9, 6.0),
+    ("6_7", "6.0–6.9", 6.0, 6.9, 7.0),
+    ("7_8", "7.0–7.9", 7.0, 7.9, 8.0),
+    ("8_9", "8.0–8.9", 8.0, 8.9, 9.0),
+    ("gte_9", "9.0+", 9.0, None, None),
+)
+_FINE_RATING_BUCKETS: tuple[tuple[str, str, float | None, float | None, float | None], ...] = (
+    ("lt_6", "<6.0", None, 5.9, 6.0),
+    ("6.0_6.5", "6.0–6.4", 6.0, 6.4, 6.5),
+    ("6.5_7.0", "6.5–6.9", 6.5, 6.9, 7.0),
+    ("7.0_7.5", "7.0–7.4", 7.0, 7.4, 7.5),
+    ("7.5_8.0", "7.5–7.9", 7.5, 7.9, 8.0),
+    ("8.0_8.5", "8.0–8.4", 8.0, 8.4, 8.5),
+    ("8.5_9.0", "8.5–8.9", 8.5, 8.9, 9.0),
+    ("9.0_9.5", "9.0–9.4", 9.0, 9.4, 9.5),
+    ("gte_9.5", "9.5+", 9.5, None, None),
+)
 
 
 class InvalidSellReasonError(ValueError):
@@ -469,8 +496,9 @@ class BookRepository:
                 raise
         return {"enabled": enabled, "proxy": cleaned_proxy or None}
 
-    def list_books(
+    def _build_book_where(
         self,
+        *,
         q: str | None = None,
         status: str | None = None,
         sell_reason: str | None = None,
@@ -481,7 +509,7 @@ class BookRepository:
         rating_max: float | None = None,
         rating_lt: float | None = None,
         unrated: bool | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
 
@@ -547,6 +575,33 @@ class BookRepository:
             params.append(float(rating_lt))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
+    def list_books(
+        self,
+        q: str | None = None,
+        status: str | None = None,
+        sell_reason: str | None = None,
+        shelf: str | None = None,
+        owner: str | None = None,
+        tag: str | None = None,
+        rating_min: float | None = None,
+        rating_max: float | None = None,
+        rating_lt: float | None = None,
+        unrated: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        where_sql, params = self._build_book_where(
+            q=q,
+            status=status,
+            sell_reason=sell_reason,
+            shelf=shelf,
+            owner=owner,
+            tag=tag,
+            rating_min=rating_min,
+            rating_max=rating_max,
+            rating_lt=rating_lt,
+            unrated=unrated,
+        )
         sql = f"SELECT * FROM books {where_sql} ORDER BY added_at DESC, id DESC"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -911,24 +966,23 @@ class BookRepository:
                 raise
         return updated_count
 
-    def _list_distinct_values(self, category: str) -> list[str]:
+    def _list_distinct_values_locked(self, category: str) -> list[str]:
         if category not in _OPTION_CATEGORIES:
             raise ValueError(f"Unsupported option category: {category}")
-        with self._lock:
-            configured = self._conn.execute(
-                """
-                SELECT name FROM library_options
-                WHERE category = ?
-                ORDER BY sort_order ASC, id ASC
-                """,
-                (category,),
-            ).fetchall()
-            status_clause = "status = 'read_sell' AND " if category == "sell_reason" else ""
-            in_books = self._conn.execute(
-                f"SELECT DISTINCT {category} AS val FROM books "
-                f"WHERE {status_clause}{category} IS NOT NULL AND TRIM({category}) != '' "
-                f"ORDER BY {category} ASC"
-            ).fetchall()
+        configured = self._conn.execute(
+            """
+            SELECT name FROM library_options
+            WHERE category = ?
+            ORDER BY sort_order ASC, id ASC
+            """,
+            (category,),
+        ).fetchall()
+        status_clause = "status = 'read_sell' AND " if category == "sell_reason" else ""
+        in_books = self._conn.execute(
+            f"SELECT DISTINCT {category} AS val FROM books "
+            f"WHERE {status_clause}{category} IS NOT NULL AND TRIM({category}) != '' "
+            f"ORDER BY {category} ASC"
+        ).fetchall()
         result: list[str] = []
         seen: set[str] = set()
         for row in configured:
@@ -942,6 +996,12 @@ class BookRepository:
                 seen.add(val)
                 result.append(val)
         return result
+
+    def _list_distinct_values(self, category: str) -> list[str]:
+        if category not in _OPTION_CATEGORIES:
+            raise ValueError(f"Unsupported option category: {category}")
+        with self._lock:
+            return self._list_distinct_values_locked(category)
 
     def list_shelves(self) -> list[str]:
         return self._list_distinct_values("shelf")
@@ -1240,17 +1300,20 @@ class BookRepository:
                 raise
         return self._option_row_to_dict(row, counts)
 
+    def _list_tags_locked(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT value AS name, COUNT(*) AS count
+            FROM books, json_each(books.tags)
+            GROUP BY value
+            ORDER BY count DESC, value ASC
+            """
+        ).fetchall()
+        return [{"name": row["name"], "count": row["count"]} for row in rows]
+
     def list_tags(self) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT value AS name, COUNT(*) AS count
-                FROM books, json_each(books.tags)
-                GROUP BY value
-                ORDER BY count DESC, value ASC
-                """
-            ).fetchall()
-        return [{"name": row["name"], "count": row["count"]} for row in rows]
+            return self._list_tags_locked()
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -1260,6 +1323,235 @@ class BookRepository:
             ).fetchall()
         by_status = {row["status"]: row["cnt"] for row in status_rows}
         return {"total": total_row["cnt"], "by_status": by_status}
+
+    def _compute_statistics_from_rows(
+        self,
+        library_total: int,
+        rows: list[sqlite3.Row],
+    ) -> dict[str, Any]:
+        total = len(rows)
+        ratings: list[float] = []
+        owner_acc: dict[str, list[Any]] = {}
+        shelf_acc: dict[str, list[Any]] = {}
+        status_acc: dict[str, list[Any]] = {}
+
+        def _add_group(
+            acc: dict[str, list[Any]],
+            key: str,
+            label: str,
+            rating: float | None,
+            is_unassigned: bool,
+        ) -> None:
+            entry = acc.get(key)
+            if entry is None:
+                entry = [label, 0, 0, 0.0, is_unassigned]
+                acc[key] = entry
+            entry[1] += 1
+            if rating is not None:
+                entry[2] += 1
+                entry[3] += rating
+
+        coarse_counts = [0] * len(_COARSE_RATING_BUCKETS)
+        fine_counts = [0] * len(_FINE_RATING_BUCKETS)
+
+        for row in rows:
+            raw_rating = row["douban_rating"]
+            rating_val = float(raw_rating) if raw_rating is not None else None
+            if rating_val is not None:
+                ratings.append(rating_val)
+                for idx, (_, _, r_min, _r_max, r_lt) in enumerate(_COARSE_RATING_BUCKETS):
+                    if (r_min is None or rating_val >= r_min) and (
+                        r_lt is None or rating_val < r_lt
+                    ):
+                        coarse_counts[idx] += 1
+                        break
+                for idx, (_, _, r_min, _r_max, r_lt) in enumerate(_FINE_RATING_BUCKETS):
+                    if (r_min is None or rating_val >= r_min) and (
+                        r_lt is None or rating_val < r_lt
+                    ):
+                        fine_counts[idx] += 1
+                        break
+
+            raw_owner = row["owner"]
+            cleaned_owner = raw_owner.strip() if isinstance(raw_owner, str) else ""
+            if cleaned_owner:
+                _add_group(owner_acc, cleaned_owner, cleaned_owner, rating_val, False)
+            else:
+                _add_group(owner_acc, UNASSIGNED_FILTER, "未设置主人", rating_val, True)
+
+            raw_shelf = row["shelf"]
+            cleaned_shelf = raw_shelf.strip() if isinstance(raw_shelf, str) else ""
+            if cleaned_shelf:
+                _add_group(shelf_acc, cleaned_shelf, cleaned_shelf, rating_val, False)
+            else:
+                _add_group(shelf_acc, UNASSIGNED_FILTER, "未设置书架", rating_val, True)
+
+            raw_status = row["status"]
+            status_key = (raw_status.strip() if isinstance(raw_status, str) else "") or "unread"
+            status_label = _STATUS_LABELS.get(status_key, status_key)
+            _add_group(status_acc, status_key, status_label, rating_val, False)
+
+        rated_count = len(ratings)
+        unrated_count = total - rated_count
+        overview = {
+            "library_total": library_total,
+            "total": total,
+            "rated_count": rated_count,
+            "unrated_count": unrated_count,
+            "rated_ratio": round(rated_count / total, 4) if total else 0.0,
+            "avg_rating": round(sum(ratings) / rated_count, 2) if rated_count else None,
+            "median_rating": round(float(statistics.median(ratings)), 2) if rated_count else None,
+            "min_rating": round(min(ratings), 1) if rated_count else None,
+            "max_rating": round(max(ratings), 1) if rated_count else None,
+        }
+
+        def _finalize_groups(
+            acc: dict[str, list[Any]],
+            *,
+            status_order: bool = False,
+        ) -> list[dict[str, Any]]:
+            items: list[dict[str, Any]] = []
+            for key, (label, count, g_rated, g_sum, is_unassigned) in acc.items():
+                items.append(
+                    {
+                        "key": key,
+                        "label": label,
+                        "count": count,
+                        "ratio": round(count / total, 4) if total else 0.0,
+                        "rated_count": g_rated,
+                        "unrated_count": count - g_rated,
+                        "avg_rating": round(g_sum / g_rated, 2) if g_rated else None,
+                        "is_unassigned": is_unassigned,
+                    }
+                )
+            if status_order:
+                order_map = {k: idx for idx, k in enumerate(_STATUS_ORDER)}
+                items.sort(key=lambda item: (order_map.get(item["key"], len(_STATUS_ORDER)), item["key"]))
+            else:
+                items.sort(key=lambda item: (item["is_unassigned"], -item["count"], item["key"]))
+            return items
+
+        def _build_rating_buckets(
+            defs: tuple[tuple[str, str, float | None, float | None, float | None], ...],
+            counts: list[int],
+        ) -> list[dict[str, Any]]:
+            buckets: list[dict[str, Any]] = []
+            for (key, label, r_min, r_max, r_lt), cnt in zip(defs, counts):
+                buckets.append(
+                    {
+                        "key": key,
+                        "label": label,
+                        "count": cnt,
+                        "ratio": round(cnt / total, 4) if total else 0.0,
+                        "rated_ratio": round(cnt / rated_count, 4) if rated_count else 0.0,
+                        "is_unrated": False,
+                        "rating_min": r_min,
+                        "rating_max": r_max,
+                        "rating_lt": r_lt,
+                    }
+                )
+            buckets.append(
+                {
+                    "key": "unrated",
+                    "label": "暂无评分",
+                    "count": unrated_count,
+                    "ratio": round(unrated_count / total, 4) if total else 0.0,
+                    "rated_ratio": 0.0,
+                    "is_unrated": True,
+                    "rating_min": None,
+                    "rating_max": None,
+                    "rating_lt": None,
+                }
+            )
+            return buckets
+
+        return {
+            "overview": overview,
+            "by_owner": _finalize_groups(owner_acc),
+            "by_shelf": _finalize_groups(shelf_acc),
+            "by_status": _finalize_groups(status_acc, status_order=True),
+            "by_rating_coarse": _build_rating_buckets(_COARSE_RATING_BUCKETS, coarse_counts),
+            "by_rating_fine": _build_rating_buckets(_FINE_RATING_BUCKETS, fine_counts),
+        }
+
+    def get_statistics(
+        self,
+        q: str | None = None,
+        status: str | None = None,
+        sell_reason: str | None = None,
+        shelf: str | None = None,
+        owner: str | None = None,
+        tag: str | None = None,
+        rating_min: float | None = None,
+        rating_max: float | None = None,
+        rating_lt: float | None = None,
+        unrated: bool | None = None,
+    ) -> dict[str, Any]:
+        where_sql, params = self._build_book_where(
+            q=q,
+            status=status,
+            sell_reason=sell_reason,
+            shelf=shelf,
+            owner=owner,
+            tag=tag,
+            rating_min=rating_min,
+            rating_max=rating_max,
+            rating_lt=rating_lt,
+            unrated=unrated,
+        )
+        with self._lock:
+            library_total_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM books"
+            ).fetchone()
+            rows = self._conn.execute(
+                f"SELECT owner, shelf, status, douban_rating FROM books {where_sql}",
+                params,
+            ).fetchall()
+        return self._compute_statistics_from_rows(int(library_total_row["cnt"]), rows)
+
+    def get_statistics_snapshot(
+        self,
+        q: str | None = None,
+        status: str | None = None,
+        sell_reason: str | None = None,
+        shelf: str | None = None,
+        owner: str | None = None,
+        tag: str | None = None,
+        rating_min: float | None = None,
+        rating_max: float | None = None,
+        rating_lt: float | None = None,
+        unrated: bool | None = None,
+    ) -> dict[str, Any]:
+        where_sql, params = self._build_book_where(
+            q=q,
+            status=status,
+            sell_reason=sell_reason,
+            shelf=shelf,
+            owner=owner,
+            tag=tag,
+            rating_min=rating_min,
+            rating_max=rating_max,
+            rating_lt=rating_lt,
+            unrated=unrated,
+        )
+        with self._lock:
+            library_total_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM books"
+            ).fetchone()
+            rows = self._conn.execute(
+                f"SELECT owner, shelf, status, douban_rating FROM books {where_sql}",
+                params,
+            ).fetchall()
+            shelves = self._list_distinct_values_locked("shelf")
+            owners = self._list_distinct_values_locked("owner")
+            sell_reasons = self._list_distinct_values_locked("sell_reason")
+            tags = self._list_tags_locked()
+        result = self._compute_statistics_from_rows(int(library_total_row["cnt"]), rows)
+        result["shelves"] = shelves
+        result["owners"] = owners
+        result["sell_reasons"] = sell_reasons
+        result["tags"] = tags
+        return result
 
     def record_unresolved(
         self,

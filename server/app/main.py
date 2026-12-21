@@ -14,6 +14,7 @@ from .routers import books as books_router
 from .routers import lookup as lookup_router
 from .routers import options as options_router
 from .routers import settings as settings_router
+from .routers import stats as stats_router
 from .routers import unresolved as unresolved_router
 from .services.cover_store import CoverStore
 from .services.providers.chain import ProviderChain
@@ -76,6 +77,7 @@ def create_app(
 
     application.include_router(lookup_router.router)
     application.include_router(books_router.router)
+    application.include_router(stats_router.router)
     application.include_router(options_router.router)
     application.include_router(settings_router.router)
     application.include_router(unresolved_router.router)
