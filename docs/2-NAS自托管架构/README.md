@@ -66,8 +66,8 @@ uv run pytest -v
 
 ## 极空间 NAS Docker Compose 部署
 
-1. 如果 ACR 仓库设为**公开**，极空间无需配置任何账号密码；若为**私有**，先在极空间 Docker 镜像仓库设置中添加 `crpi-yv7aerydikiw3lai.cn-beijing.personal.cr.aliyuncs.com` 与对应账号/固定密码。
-2. 在极空间 Docker → Compose → 创建项目，直接粘贴以下内容并启动（无需上传源码，无需 `build`）：
+1. 因为当前 ACR 仓库为**私有**，先在极空间 Docker 镜像仓库设置中添加 `crpi-yv7aerydikiw3lai.cn-beijing.personal.cr.aliyuncs.com` 与对应账号/固定密码（若以后改为公开则无需配置）。
+2. 在极空间 Docker → Compose → 创建项目（或编辑已有项目），粘贴以下内容并启动/重建（无需上传源码，无需 `build`）：
 
 ```yaml
 services:
@@ -82,8 +82,33 @@ services:
       - DATA_DIR=/app/data
       # 可选：填写 isbn.work 的 appKey 后自动成为第一优先级数据源
       # - ISBN_WORK_API_KEY=your_key_here
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    restart: unless-stopped
+
+  watchtower:
+    image: nickfedor/watchtower:latest
+    # 如 Docker Hub 拉取较慢，可替换为：ghcr.io/nicholas-fedor/watchtower:latest
+    container_name: family-library-watchtower
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - TZ=Asia/Shanghai
+      - WATCHTOWER_LABEL_ENABLE=true
+      - WATCHTOWER_POLL_INTERVAL=300
+      - WATCHTOWER_CLEANUP=true
+      # 私有 ACR 拉取凭据（请在极空间 Compose 中替换为真实访问凭证，切勿提交到 Git）
+      - REPO_USER=your_acr_username
+      - REPO_PASS=your_acr_password
     restart: unless-stopped
 ```
+
+> **Watchtower 自动更新说明**
+> - **镜像选型**：使用持续维护的社区分支 `nickfedor/watchtower`（原版 `containrrr/watchtower` 已归档，在新版 Docker Engine 上可能出现 API 版本兼容报错）。
+> - **作用范围**：启用 `WATCHTOWER_LABEL_ENABLE=true` 后仅监控带 `com.centurylinklabs.watchtower.enable=true` 标签的容器（即北京 ACR 上的 `family-library`），不会影响 NAS 上其他容器，也不会每 5 分钟访问 Docker Hub。
+> - **安全提醒**：`REPO_USER` / `REPO_PASS` 请仅填写在极空间本地 Compose 配置中，不要把真实 ACR 固定密码提交到 Git 仓库。
+> - **数据与入口**：Watchtower 触发重建时会先优雅停止旧容器再启动新容器；SQLite（WAL）与 `covers/` 均持久化在宿主机挂载目录，`tailscale serve --bg 8000` 转发的是宿主机端口，均不受容器重建影响。
+> - **验收检查**：更新 Compose 项目并启动后，查看 `family-library-watchtower` 容器日志，确认出现轮询启动且对 `family-library` 的检查无 `401 Unauthorized` 或 Docker API 报错；之后每次 `git push` 等 GitHub Actions 推送完成 `:latest`，约 5 分钟内会自动拉取并重建（旧镜像由 `WATCHTOWER_CLEANUP=true` 自动清理）。
 
 迁移本地测试数据时，直接把本机 `data/` 目录里的 `library.db` 和 `covers/` 拷贝到 `/SATA存储11/Project/family-library/data/` 即可；也可以随时在网页「我的书库」点击「导出 JSON」（`GET /api/export`）备份书单。
 
