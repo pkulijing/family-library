@@ -75,9 +75,9 @@ services:
     image: crpi-yv7aerydikiw3lai.cn-beijing.personal.cr.aliyuncs.com/pkulijing-dev/family-library:latest
     container_name: family-library
     ports:
-      - "8000:8000"
+      - "9696:8000"
     volumes:
-      - /SATA存储11/Project/family-library/data:/app/data
+      - ./data:/app/data
     environment:
       - DATA_DIR=/app/data
       # 可选：填写 isbn.work 的 appKey 后自动成为第一优先级数据源
@@ -107,17 +107,17 @@ services:
 > - **镜像选型**：使用持续维护的社区分支 `nickfedor/watchtower`（原版 `containrrr/watchtower` 已归档，在新版 Docker Engine 上可能出现 API 版本兼容报错）。
 > - **作用范围**：启用 `WATCHTOWER_LABEL_ENABLE=true` 后仅监控带 `com.centurylinklabs.watchtower.enable=true` 标签的容器（即北京 ACR 上的 `family-library`），不会影响 NAS 上其他容器，也不会每 5 分钟访问 Docker Hub。
 > - **安全提醒**：`REPO_USER` / `REPO_PASS` 请仅填写在极空间本地 Compose 配置中，不要把真实 ACR 固定密码提交到 Git 仓库。
-> - **数据与入口**：Watchtower 触发重建时会先优雅停止旧容器再启动新容器；SQLite（WAL）与 `covers/` 均持久化在宿主机挂载目录，`tailscale serve --bg 8000` 转发的是宿主机端口，均不受容器重建影响。
+> - **数据与入口**：Watchtower 触发重建时会先优雅停止旧容器再启动新容器；`./data` 会由 Compose 解析为宿主机绝对路径写入容器元数据，Watchtower 重建时原样复用，SQLite（WAL）与 `covers/` 均不受影响，`tailscale serve --bg 9696` 转发的是宿主机端口也不受影响。
 > - **验收检查**：更新 Compose 项目并启动后，查看 `family-library-watchtower` 容器日志，确认出现轮询启动且对 `family-library` 的检查无 `401 Unauthorized` 或 Docker API 报错；之后每次 `git push` 等 GitHub Actions 推送完成 `:latest`，约 5 分钟内会自动拉取并重建（旧镜像由 `WATCHTOWER_CLEANUP=true` 自动清理）。
 
-迁移本地测试数据时，直接把本机 `data/` 目录里的 `library.db` 和 `covers/` 拷贝到 `/SATA存储11/Project/family-library/data/` 即可；也可以随时在网页「我的书库」点击「导出 JSON」（`GET /api/export`）备份书单。
+迁移本地测试数据时，直接把本机 `data/` 目录里的 `library.db` 和 `covers/` 拷贝到 Compose 项目目录下的 `data/` 目录即可；也可以随时在网页「我的书库」点击「导出 JSON」（`GET /api/export`）备份书单。
 
 ## Tailscale HTTPS 配置（手机摄像头扫码必需）
 
 Android Chrome 仅在 **HTTPS**（或 `localhost`）下允许网页调用摄像头。在宿主/NAS 上执行：
 
 ```bash
-tailscale serve --bg 8000
+tailscale serve --bg 9696
 ```
 
 并确认手机端 Tailscale App 已开启 **Use Tailscale DNS**，之后打开分配的 `https://<hostname>.<tailnet>.ts.net/` 即可调用后置摄像头扫码并「添加到主屏幕」。
