@@ -20,6 +20,10 @@
   box-sizing: border-box;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 html,
 body {
   margin: 0;
@@ -29,6 +33,7 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
 }
 
 .sr-only {
@@ -132,6 +137,8 @@ body {
 
 .tab-panel {
   display: none;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .tab-panel.is-active {
@@ -223,8 +230,11 @@ h2 {
 }
 
 .badge {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
   padding: 3px 9px;
   border-radius: 999px;
   font-size: 0.76rem;
@@ -273,8 +283,11 @@ h2 {
 }
 
 .tag-pill {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 0.74rem;
@@ -322,8 +335,20 @@ h2 {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   margin-bottom: 14px;
+}
+
+.scan-card-head > div {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.scan-card-head .badge,
+.settings-card-head .badge {
+  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .viewfinder-wrap {
@@ -505,8 +530,14 @@ textarea {
   background: var(--surface);
   color: var(--text);
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   outline: none;
   transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+select {
+  text-overflow: ellipsis;
 }
 
 input:focus,
@@ -654,6 +685,8 @@ textarea:focus {
   flex-direction: column;
   gap: 12px;
   margin-bottom: 18px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .shelf-header-row {
@@ -754,7 +787,7 @@ textarea:focus {
 
 .search-filter-row {
   display: grid;
-  grid-template-columns: minmax(210px, 1.6fr) repeat(4, minmax(115px, 1fr));
+  grid-template-columns: minmax(180px, 1.6fr) repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -785,6 +818,11 @@ textarea:focus {
   background: #fbf8f2;
   border: 1px dashed var(--border);
   align-items: center;
+}
+
+.sell-reason-chip-row .meta-line {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .sell-reason-chip-row .chip {
@@ -987,7 +1025,13 @@ textarea:focus {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.settings-card-head > div {
+  flex: 1 1 180px;
+  min-width: 0;
 }
 
 .option-add-form {
@@ -1090,6 +1134,8 @@ textarea:focus {
   gap: 8px;
   overflow-x: auto;
   padding-bottom: 2px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chip {
@@ -1114,7 +1160,7 @@ textarea:focus {
 
 .book-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
   gap: 14px;
 }
 
@@ -1130,6 +1176,7 @@ textarea:focus {
   transition: transform 0.12s, border-color 0.12s;
   text-align: left;
   width: 100%;
+  min-width: 0;
   font: inherit;
   color: inherit;
 }
@@ -1233,12 +1280,13 @@ textarea:focus {
   bottom: 0;
   left: 0;
   right: 0;
+  width: 100%;
   z-index: 20;
   background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(10px);
   border-top: 1px solid var(--border);
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
 }
 
@@ -1252,6 +1300,7 @@ textarea:focus {
   font-size: 0.78rem;
   font-weight: 600;
   padding: 6px 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1356,19 +1405,19 @@ textarea:focus {
 .confirm-form {
   margin-top: 14px;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
 .form-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 
 .form-row-3 {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -1376,6 +1425,7 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   font-size: 0.84rem;
   font-weight: 600;
   color: var(--muted);
@@ -1401,7 +1451,7 @@ textarea:focus {
 .detail-quick-row {
   margin-top: 14px;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -1461,9 +1511,9 @@ textarea:focus {
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 719.98px) {
   .search-filter-row {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .search-filter-row input[type="search"] {
