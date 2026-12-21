@@ -66,7 +66,7 @@ uv run pytest -v
 
 ## 极空间 NAS Docker Compose 部署
 
-1. 因为当前 ACR 仓库为**私有**，先在极空间 Docker 镜像仓库设置中添加 `crpi-yv7aerydikiw3lai.cn-beijing.personal.cr.aliyuncs.com` 与对应账号/固定密码（若以后改为公开则无需配置）。
+1. 当前 ACR 仓库已设为**公开**，极空间与 Watchtower 均可匿名拉取，无需配置 ACR 账号密码（推送权限仅保留在 GitHub Actions Secrets）；若以后改为私有，再另行挂载只读 `config.json` 或配置仓库凭据。
 2. 在极空间 Docker → Compose → 创建项目（或编辑已有项目），粘贴以下内容并启动/重建（无需上传源码，无需 `build`）：
 
 ```yaml
@@ -97,16 +97,13 @@ services:
       - WATCHTOWER_LABEL_ENABLE=true
       - WATCHTOWER_POLL_INTERVAL=300
       - WATCHTOWER_CLEANUP=true
-      # 私有 ACR 拉取凭据（请在极空间 Compose 中替换为真实访问凭证，切勿提交到 Git）
-      - REPO_USER=your_acr_username
-      - REPO_PASS=your_acr_password
     restart: unless-stopped
 ```
 
 > **Watchtower 自动更新说明**
 > - **镜像选型**：使用持续维护的社区分支 `nickfedor/watchtower`（原版 `containrrr/watchtower` 已归档，在新版 Docker Engine 上可能出现 API 版本兼容报错）。
 > - **作用范围**：启用 `WATCHTOWER_LABEL_ENABLE=true` 后仅监控带 `com.centurylinklabs.watchtower.enable=true` 标签的容器（即北京 ACR 上的 `family-library`），不会影响 NAS 上其他容器，也不会每 5 分钟访问 Docker Hub。
-> - **安全提醒**：`REPO_USER` / `REPO_PASS` 请仅填写在极空间本地 Compose 配置中，不要把真实 ACR 固定密码提交到 Git 仓库。
+> - **安全提醒**：镜像仅打包应用代码，不包含 `./data` 藏书数据、代理或 API Key；公开仓库下 NAS 端无需存放 ACR 固定密码（该密码含 push 权限，仅保留在 GitHub Actions Secrets 即可）。
 > - **数据与入口**：Watchtower 触发重建时会先优雅停止旧容器再启动新容器；`./data` 会由 Compose 解析为宿主机绝对路径写入容器元数据，Watchtower 重建时原样复用，SQLite（WAL）与 `covers/` 均不受影响，`tailscale serve --bg 9696` 转发的是宿主机端口也不受影响。
 > - **验收检查**：更新 Compose 项目并启动后，查看 `family-library-watchtower` 容器日志，确认出现轮询启动且对 `family-library` 的检查无 `401 Unauthorized` 或 Docker API 报错；之后每次 `git push` 等 GitHub Actions 推送完成 `:latest`，约 5 分钟内会自动拉取并重建（旧镜像由 `WATCHTOWER_CLEANUP=true` 自动清理）。
 
