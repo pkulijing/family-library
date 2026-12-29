@@ -7,6 +7,7 @@ WORKDIR /app
 COPY server/pyproject.toml server/uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
+COPY LICENSE /app/LICENSE
 COPY server/app ./app
 COPY server/static ./static
 

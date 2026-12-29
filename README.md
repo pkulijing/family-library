@@ -18,3 +18,7 @@ DATA_DIR=../data uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 部署、GitHub Actions → 阿里云 ACR 自动构建、极空间 Docker Compose 与 Tailscale HTTPS 配置见 [docs/2-NAS自托管架构/README.md](docs/2-NAS自托管架构/README.md)。
+
+## 许可证
+
+pkulijing 的原创代码、配置和文档采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)。第三方内容沿用各自的许可。内置的 `server/static/vendor/html5-qrcode.min.js` 沿用上游许可。
